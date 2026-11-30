@@ -1,0 +1,49 @@
+body {
+    font-family: 'Inter', system-ui, sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+}
+
+/* Clean executive PDF / Print layout */
+@media print {
+    aside, #sidebar-overlay, header, .no-print, button, select, input, textarea,
+    #modal-case, #modal-activity, #modal-sync, #modal-unit, #modal-confirm,
+    #modal-login, #modal-password, #modal-user, #toast-container {
+        display: none !important;
+    }
+    main {
+        margin: 0 !important;
+        padding: 0 !important;
+        width: 100% !important;
+        max-width: 100% !important;
+    }
+    .print-header {
+        display: block !important;
+    }
+    .card-print {
+        break-inside: avoid;
+        box-shadow: none !important;
+        border: 1px solid #cbd5e1 !important;
+    }
+    body {
+        background: #ffffff !important;
+        color: #000000 !important;
+    }
+}
+
