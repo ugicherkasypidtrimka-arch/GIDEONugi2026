@@ -1,5 +1,6 @@
 import { CLUSTERS, CLUSTERS_ORDER, CRITERIA, UNITS } from './config.js';
-import { canEditUnit, state } from './state.js';
+import { canEditUnit, getForeignUnits, state } from './state.js';
+import { escapeHtml } from './utils.js';
 
 // =========================================================================
 // CALCULATION ENGINE (100 START, +20 BONUS CAP, x1.5 REPEAT, >= 0)
@@ -41,15 +42,22 @@ export function getZoneInfo(score) {
     };
 }
 
-export function getMonthCases() {
+export function getPreviousMonthKey(monthStr) {
+    const [y, m] = String(monthStr || '').split('-').map(Number);
+    if (!y || !m) return '';
+    const d = new Date(y, m - 2, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function getMonthCases(monthStr = state.selectedMonth) {
     return state.cases
-        .filter(c => c.month === state.selectedMonth)
+        .filter(c => c.month === monthStr)
         .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || b.id || '').localeCompare(String(a.createdAt || a.id || '')));
 }
 
-export function getMonthActivities() {
+export function getMonthActivities(monthStr = state.selectedMonth) {
     return state.activities
-        .filter(a => a.month === state.selectedMonth)
+        .filter(a => a.month === monthStr)
         .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || b.id || '').localeCompare(String(a.createdAt || a.id || '')));
 }
 
@@ -64,9 +72,9 @@ export function compareUnitsByRank(a, b) {
     return a.name.localeCompare(b.name, 'uk');
 }
 
-export function calculateAllUnitsStats() {
-    const monthCases = getMonthCases();
-    const monthActs = getMonthActivities();
+export function calculateUnitsStatsForMonth(monthStr) {
+    const monthCases = getMonthCases(monthStr);
+    const monthActs = getMonthActivities(monthStr);
 
     const stats = UNITS.map(unit => {
         const uCases = monthCases.filter(c => c.unitId === unit.id);
@@ -133,23 +141,50 @@ export function calculateAllUnitsStats() {
     return stats; // Returned in canonical Кущ -> ТВП order
 }
 
-export function buildHierarchicalUnitOptionsHtml(includeAllOption = false, onlyEditable = false) {
+export function calculateAllUnitsStats() {
+    const current = calculateUnitsStatsForMonth(state.selectedMonth);
+    const prevKey = getPreviousMonthKey(state.selectedMonth);
+    const hasPrevData = prevKey && (
+        state.cases.some(c => c.month === prevKey) ||
+        state.activities.some(a => a.month === prevKey)
+    );
+    if (hasPrevData) {
+        const prevMap = new Map(calculateUnitsStatsForMonth(prevKey).map(u => [u.id, u]));
+        current.forEach(u => {
+            const p = prevMap.get(u.id);
+            u.prevScore = p ? p.score : null;
+            u.scoreDelta = (p && u.isInspected && p.isInspected) ? Number((u.score - p.score).toFixed(1)) : null;
+        });
+    } else {
+        current.forEach(u => { u.prevScore = null; u.scoreDelta = null; });
+    }
+    return current;
+}
+
+export function buildHierarchicalUnitOptionsHtml(includeAllOption = false, filterMode = false) {
+    // filterMode: false (all), true/'editable' (own editable units), 'foreign' (other curators' units for cross-audit)
     let html = includeAllOption ? `<option value="all">Усі підрозділи (${UNITS.length})</option>` : '';
+    const foreignSet = filterMode === 'foreign' ? new Set(getForeignUnits().map(u => u.id)) : null;
     let count = 0;
     CLUSTERS_ORDER.forEach(clusterId => {
         const cl = CLUSTERS[clusterId];
-        const clUnits = UNITS.filter(u => u.cluster === clusterId && (!onlyEditable || canEditUnit(u.id)));
+        const clUnits = UNITS.filter(u => {
+            if (u.cluster !== clusterId) return false;
+            if (filterMode === true || filterMode === 'editable') return canEditUnit(u.id);
+            if (filterMode === 'foreign') return foreignSet.has(u.id);
+            return true;
+        });
         if (clUnits.length === 0) return;
-        html += `<optgroup label="${cl.name} (${cl.badge})">`;
+        html += `<optgroup label="${escapeHtml(cl.name)} (${escapeHtml(cl.badge)})">`;
         clUnits.forEach(u => {
             count++;
             const prefix = u.isHub ? '★ [КУЩ] ' : '   ↳ [ТВП] ';
-            html += `<option value="${u.id}">${prefix}${u.name} — ${u.curator}</option>`;
+            html += `<option value="${escapeHtml(u.id)}">${prefix}${escapeHtml(u.name)} — ${escapeHtml(u.curator)}</option>`;
         });
         html += `</optgroup>`;
     });
-    if (onlyEditable && count === 0) {
-        return `<option value="">За вами не закріплено підрозділів</option>`;
+    if ((filterMode === true || filterMode === 'editable' || filterMode === 'foreign') && count === 0) {
+        return `<option value="">Немає доступних підрозділів</option>`;
     }
     return html;
 }

@@ -17,19 +17,34 @@ import {
     getCriterionByCode,
     getMonthActivities,
     getMonthCases,
+    getPreviousMonthKey,
     getUnitById,
     getZoneInfo
 } from './engine.js';
-import { canDelete, canEdit, canEditUnit, getEditableUnits, isAdmin, saveToStorage, state } from './state.js';
+import {
+    canDelete,
+    canEdit,
+    canEditUnit,
+    getEditableUnits,
+    getForeignUnits,
+    isAdmin,
+    isMonthEditable,
+    saveToStorage,
+    state
+} from './state.js';
 import {
     apiChangePassword,
+    apiCommentAudit,
     apiDeleteUser,
+    apiListAudits,
     apiListUsers,
     apiLogin,
     apiLogout,
     apiResetPassword,
+    apiReviewAudit,
     apiSaveUnits,
     apiSaveUser,
+    apiSubmitAudit,
     apiUnlockUser,
     queueBatch,
     queueDelete,
@@ -41,6 +56,7 @@ import {
     formatDateUA,
     formatNum,
     getDefaultDateForMonth,
+    getLocalTodayISO,
     showToast
 } from './utils.js';
 
@@ -56,9 +72,11 @@ function toggleEl(id, show) {
 
 export function updateAuthUI() {
     const u = state.currentUser;
-    const editable = canEdit();
+    const monthOpen = isMonthEditable(state.selectedMonth);
+    const editable = canEdit() && monthOpen;
     const deletable = canDelete();
     const admin = isAdmin();
+    const loggedInWithSync = Boolean(state.syncUrl) && Boolean(u);
     const needsLogin = Boolean(state.syncUrl) && !u;
 
     const nameEl = document.getElementById('auth-user-name');
@@ -77,12 +95,14 @@ export function updateAuthUI() {
     toggleEl('btn-header-login', needsLogin);
     toggleEl('auth-user-actions', Boolean(u));
     toggleEl('nav-admin-section', admin);
+    toggleEl('nav-audits-btn', loggedInWithSync);
+    toggleEl('btn-cross-audit', loggedInWithSync);
 
     toggleEl('btn-add-case', editable);
     toggleEl('btn-add-activity', editable);
+    toggleEl('btn-demo', deletable);
     toggleEl('btn-import-json', deletable);
     toggleEl('btn-clear-month', deletable);
-    toggleEl('btn-push-all-local', editable);
 }
 
 export function updateNavActiveState() {
@@ -90,15 +110,29 @@ export function updateNavActiveState() {
 
     document.querySelectorAll('.nav-btn').forEach(btn => {
         const isActive = btn.dataset.nav === state.activeTab;
+        const wasHidden = btn.classList.contains('hidden');
+        const displayCls = wasHidden ? 'hidden' : 'flex';
         if (isActive) {
-            btn.className = 'nav-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold bg-[#d97706] text-white shadow-md shadow-amber-900/20 transition-all cursor-pointer';
+            btn.className = `nav-btn ${displayCls} w-full items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold bg-[#d97706] text-white shadow-md shadow-amber-900/20 transition-all cursor-pointer`;
         } else {
-            btn.className = 'nav-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-300 hover:bg-slate-800/80 hover:text-white transition-all cursor-pointer';
+            btn.className = `nav-btn ${displayCls} w-full items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium text-slate-300 hover:bg-slate-800/80 hover:text-white transition-all cursor-pointer`;
         }
     });
 
+    const navCasesBadge = document.getElementById('nav-cases-count');
+    if (navCasesBadge) navCasesBadge.textContent = getMonthCases().length;
+
     const navBadge = document.getElementById('nav-activities-count');
     if (navBadge) navBadge.textContent = getMonthActivities().length;
+
+    const navAuditsBadge = document.getElementById('nav-audits-count');
+    if (navAuditsBadge) {
+        const pendingCnt = (state.audits || []).filter(a => a.status === 'pending').length;
+        navAuditsBadge.textContent = pendingCnt;
+        navAuditsBadge.className = pendingCnt > 0
+            ? 'text-[11px] px-2 py-0.5 rounded-md bg-red-500 text-white font-bold'
+            : 'text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300';
+    }
 
     const hasDemo = state.cases.some(c => String(c.id).startsWith('demo_')) ||
         state.activities.some(a => String(a.id).startsWith('demo_'));
@@ -107,7 +141,9 @@ export function updateNavActiveState() {
 
     const titleMap = {
         overview: 'Загальний рейтинг області',
+        cases: 'Реєстр оцінок (кейсів)',
         activities: 'Журнал проведених заходів',
+        audits: 'Перехресний аудит',
         cluster_cherkasy: 'Черкаський кущ (1+7)',
         cluster_uman: 'Уманський кущ (1+5)',
         cluster_zvenyhorodka: 'Звенигородський кущ (1+4)',
@@ -124,6 +160,9 @@ export function renderCurrentView() {
     if (state.activeTab === 'admin' && !isAdmin()) {
         state.activeTab = 'overview';
     }
+    if (state.activeTab === 'audits' && (!state.syncUrl || !state.currentUser)) {
+        state.activeTab = 'overview';
+    }
     populateMonthSelector();
     updateNavActiveState();
     const container = document.getElementById('main-content');
@@ -135,8 +174,12 @@ export function renderCurrentView() {
 
     if (state.activeTab === 'overview') {
         renderOverviewTab(container);
+    } else if (state.activeTab === 'cases') {
+        renderCasesTab(container);
     } else if (state.activeTab === 'activities') {
         renderActivitiesTab(container);
+    } else if (state.activeTab === 'audits') {
+        renderAuditsTab(container);
     } else if (state.activeTab.startsWith('cluster_')) {
         renderClusterTab(container, state.activeTab);
     } else if (state.activeTab === 'matrix') {
@@ -179,7 +222,8 @@ function buildOverviewTableRowsHtml(allStats) {
             if (clUnits.length === 0) return;
             anyRows = true;
 
-            const clAvg = clUnits.reduce((s, u) => s + u.score, 0) / clUnits.length;
+            const fullClUnits = allStats.filter(u => u.cluster === clusterId);
+            const clAvg = fullClUnits.length ? fullClUnits.reduce((s, u) => s + u.score, 0) / fullClUnits.length : 100;
             const clZone = getZoneInfo(clAvg);
 
             tableRowsHtml += `
@@ -188,9 +232,9 @@ function buildOverviewTableRowsHtml(allStats) {
                         <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="flex items-center gap-2.5">
                                 <span class="w-2 h-2 rounded-full bg-amber-400"></span>
-                                <span class="font-bold text-xs sm:text-sm tracking-wide uppercase">${cl.name}</span>
-                                <span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">${cl.badge}</span>
-                                <span class="text-xs text-slate-400 hidden md:inline">· ${cl.curatorsDesc}</span>
+                                <span class="font-bold text-xs sm:text-sm tracking-wide uppercase">${escapeHtml(cl.name)}</span>
+                                <span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">${escapeHtml(cl.badge)}</span>
+                                <span class="text-xs text-slate-400 hidden md:inline">· ${escapeHtml(cl.curatorsDesc)}</span>
                             </div>
                             <div class="flex items-center gap-3 text-xs">
                                 <span class="text-slate-400">Середній по кущу:</span>
@@ -228,21 +272,62 @@ function buildOverviewTableRowsHtml(allStats) {
     return tableRowsHtml;
 }
 
+function formatDeltaBadge(delta) {
+    if (delta === null || delta === undefined || delta === 0) return '';
+    if (delta > 0) {
+        return `<span title="Зміна до минулого місяця" class="inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">▲ +${formatNum(delta)}</span>`;
+    }
+    return `<span title="Зміна до минулого місяця" class="inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-50 text-red-700">▼ ${formatNum(delta)}</span>`;
+}
+
+function isAuditGeneratedId(id) {
+    const s = String(id || '');
+    return s.startsWith('case_aud_') || s.startsWith('act_aud_');
+}
+
+function canEditRecord(rec) {
+    if (!rec) return false;
+    if (!isAdmin() && state.syncUrl && (isAuditGeneratedId(rec.id) || rec.type === 'crosscheck')) return false;
+    return canEditUnit(rec.unitId, rec.month);
+}
+
+function parseCrossAuditComment(comment) {
+    const str = String(comment || '');
+    const m = str.match(/^\[Перехресний аудит\s*·\s*провів:\s*([^\]]+)\]\s*([\s\S]*)$/);
+    if (!m) return { isCrossAudit: false, auditor: '', text: str };
+    return { isCrossAudit: true, auditor: m[1].trim(), text: m[2].trim() };
+}
+
 function renderOverviewTab(container) {
     const allStats = calculateAllUnitsStats();
     const monthCases = getMonthCases();
     const monthActs = getMonthActivities();
 
-    const avgScore = allStats.reduce((sum, u) => sum + u.score, 0) / allStats.length;
+    const totalUnits = allStats.length || 1;
+    const hubCount = allStats.filter(u => u.isHub).length;
+    const tvpCount = allStats.length - hubCount;
+    const avgScore = allStats.reduce((sum, u) => sum + u.score, 0) / totalUnits;
+    const prevAvg = allStats.some(u => u.prevScore !== null)
+        ? allStats.reduce((sum, u) => sum + (u.prevScore ?? 100), 0) / totalUnits
+        : null;
+    const avgDelta = prevAvg !== null ? Number((avgScore - prevAvg).toFixed(1)) : null;
+
     const greenCount = allStats.filter(u => u.zone.key === 'green').length;
     const yellowCount = allStats.filter(u => u.zone.key === 'yellow').length;
     const redCount = allStats.filter(u => u.zone.key === 'red').length;
 
     const totalMotDone = allStats.reduce((s, u) => s + Math.min(10, u.motorolaCount), 0);
     const totalCovDone = allStats.reduce((s, u) => s + Math.min(2, u.covertCount), 0);
-    const planPct = Math.round(((totalMotDone + totalCovDone) / (22 * 12)) * 100);
+    const planTarget = totalUnits * 12;
+    const planPct = Math.round(((totalMotDone + totalCovDone) / planTarget) * 100);
 
     const monthLabel = getMonthLabel(state.selectedMonth);
+    const monthClosedNotice = (state.syncUrl && state.currentUser && !isAdmin() && !isMonthEditable(state.selectedMonth)) ? `
+        <div class="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 text-xs text-amber-900 flex items-center gap-2.5 no-print">
+            <i data-lucide="lock" class="w-4 h-4 text-amber-600 shrink-0"></i>
+            <span><b>${monthLabel}</b> вже закрито для редагування кураторами (минулий місяць відкритий лише перші 5 днів нового місяця). Зміни може вносити лише адміністратор.</span>
+        </div>
+    ` : '';
 
     const emptyBannerHtml = (monthCases.length === 0 && monthActs.length === 0) ? `
         <div class="bg-gradient-to-r from-[#0f172a] to-slate-800 rounded-2xl p-5 text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-md no-print">
@@ -252,12 +337,13 @@ function renderOverviewTab(container) {
                 </div>
                 <div>
                     <h3 class="font-bold text-base">За ${monthLabel} дані ще не внесено</h3>
-                    <p class="text-sm text-slate-300 mt-0.5">Усі 22 підрозділи мають стартові 100 балів. Додайте перший кейс або завантажте демо-набір, щоб побачити ієрархічний рейтинг та аналітику в дії.</p>
+                    <p class="text-sm text-slate-300 mt-0.5">Усі 22 підрозділи мають стартові 100 балів.${canDelete() ? ' Додайте перший кейс або завантажте демо-набір, щоб побачити ієрархічний рейтинг та аналітику в дії.' : ''}</p>
                 </div>
             </div>
+            ${canDelete() ? `
             <button onclick="onEmptyBannerDemoClick()" class="px-4 py-2.5 rounded-xl bg-[#d97706] hover:bg-amber-600 text-white text-sm font-semibold shadow-sm shrink-0 transition-colors cursor-pointer">
                 Завантажити демо-дані (Листопад 2026)
-            </button>
+            </button>` : ''}
         </div>
     ` : '';
 
@@ -284,6 +370,7 @@ function renderOverviewTab(container) {
     const maxTopCount = top5Codes.length ? top5Codes[0].count : 1;
 
     container.innerHTML = `
+        ${monthClosedNotice}
         ${emptyBannerHtml}
 
         <!-- 5 KPI Cards -->
@@ -293,11 +380,12 @@ function renderOverviewTab(container) {
                     <span>Середній бал</span>
                     <i data-lucide="award" class="w-4 h-4 text-[#d97706]"></i>
                 </div>
-                <div class="mt-2 flex items-baseline gap-2">
+                <div class="mt-2 flex items-baseline gap-2 flex-wrap">
                     <span class="text-3xl font-extrabold text-slate-900">${avgScore.toFixed(1)}</span>
                     <span class="text-xs text-slate-400 font-medium">/ 100</span>
+                    ${formatDeltaBadge(avgDelta)}
                 </div>
-                <div class="mt-1 text-xs text-slate-500">4 кущі · 18 ТВП області</div>
+                <div class="mt-1 text-xs text-slate-500">${hubCount} кущі · ${tvpCount} ТВП області</div>
             </div>
 
             <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm border-l-4 border-l-[#10b981] card-print">
@@ -309,7 +397,7 @@ function renderOverviewTab(container) {
                     <span class="text-3xl font-extrabold text-emerald-600">${greenCount}</span>
                     <span class="text-xs text-slate-400">підрозділів</span>
                 </div>
-                <div class="mt-1 text-xs text-slate-500">${Math.round((greenCount / 22) * 100)}% від області</div>
+                <div class="mt-1 text-xs text-slate-500">${Math.round((greenCount / totalUnits) * 100)}% від області</div>
             </div>
 
             <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm border-l-4 border-l-[#f59e0b] card-print">
@@ -343,7 +431,7 @@ function renderOverviewTab(container) {
                 </div>
                 <div class="mt-2 flex items-baseline gap-2">
                     <span class="text-3xl font-extrabold text-slate-900">${planPct}%</span>
-                    <span class="text-xs text-slate-400">(${totalMotDone + totalCovDone}/264)</span>
+                    <span class="text-xs text-slate-400">(${totalMotDone + totalCovDone}/${planTarget})</span>
                 </div>
                 <div class="mt-1.5 w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
                     <div class="h-full bg-blue-600 rounded-full" style="width: ${planPct}%"></div>
@@ -357,15 +445,15 @@ function renderOverviewTab(container) {
             <div class="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3 no-print">
                 <div class="inline-flex flex-wrap p-1 rounded-xl bg-slate-100 gap-0.5">
                     <button onclick="setViewMode('hierarchy')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'hierarchy' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">Кущ → ТВП (ієрархія)</button>
-                    <button onclick="setViewMode('score')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'score' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">За балами (усі 22)</button>
-                    <button onclick="setViewMode('hub')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'hub' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">Ліга 1: Кущові (4)</button>
-                    <button onclick="setViewMode('tvp')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'tvp' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">Ліга 2: ТВП (18)</button>
+                    <button onclick="setViewMode('score')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'score' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">За балами (усі ${allStats.length})</button>
+                    <button onclick="setViewMode('hub')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'hub' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">Ліга 1: Кущові (${hubCount})</button>
+                    <button onclick="setViewMode('tvp')" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${state.viewMode === 'tvp' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">Ліга 2: ТВП (${tvpCount})</button>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
                     <select onchange="setCuratorFilter(this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-slate-50 focus:outline-none focus:border-[#d97706]">
-                        <option value="all" ${state.curatorFilter === 'all' ? 'selected' : ''}>Усі куратори (5)</option>
-                        ${CURATORS.map(c => `<option value="${c}" ${state.curatorFilter === c ? 'selected' : ''}>${c}</option>`).join('')}
+                        <option value="all" ${state.curatorFilter === 'all' ? 'selected' : ''}>Усі куратори (${CURATORS.length})</option>
+                        ${CURATORS.map(c => `<option value="${escapeHtml(c)}" ${state.curatorFilter === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
                     </select>
 
                     <div class="relative">
@@ -526,8 +614,8 @@ function renderOverviewTableRow(u, isHierarchyMode, flatIndex = null) {
         <tr onclick="openUnitModal('${u.id}')" class="${rowBg} transition-colors cursor-pointer group">
             <td class="py-3 px-4 text-center font-bold text-slate-500 text-xs">#${flatIndex !== null ? flatIndex : u.rank}</td>
             <td class="py-3 px-4">${unitNameCell}</td>
-            <td class="py-3 px-4 text-slate-600 text-xs">${CLUSTERS[u.cluster].shortName}</td>
-            <td class="py-3 px-4 text-slate-700 text-xs font-medium">${u.curator}</td>
+            <td class="py-3 px-4 text-slate-600 text-xs">${escapeHtml(CLUSTERS[u.cluster].shortName)}</td>
+            <td class="py-3 px-4 text-slate-700 text-xs font-medium">${escapeHtml(u.curator)}</td>
             <td class="py-3 px-4 text-center">
                 ${u.penalties < 0
                     ? `<span class="font-semibold text-red-600">${formatNum(u.penalties)}</span> <span class="text-[11px] text-slate-400">(${u.penaltyCount})</span>`
@@ -543,8 +631,11 @@ function renderOverviewTableRow(u, isHierarchyMode, flatIndex = null) {
                 <span class="text-slate-300 mx-0.5">/</span>
                 <span class="inline-flex items-center px-2 py-0.5 rounded-md ${u.covertCount >= 2 ? 'bg-emerald-50 text-emerald-700 font-semibold' : 'bg-slate-100 text-slate-600'}">${u.covertCount}/2</span>
             </td>
-            <td class="py-3 px-4 text-right">
-                <span class="text-base font-extrabold ${u.zone.textClass}">${formatNum(u.score)}</span>
+            <td class="py-3 px-4 text-right whitespace-nowrap">
+                <div class="inline-flex items-center justify-end gap-1.5">
+                    ${formatDeltaBadge(u.scoreDelta)}
+                    <span class="text-base font-extrabold ${u.zone.textClass}">${formatNum(u.score)}</span>
+                </div>
             </td>
             <td class="py-3 px-4 text-center">
                 <div class="inline-flex flex-col items-center gap-0.5">
@@ -599,7 +690,7 @@ function renderActivitiesTab(container) {
                             ? `<div class="flex items-center gap-2"><span class="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#0f172a] text-amber-400">КУЩ</span><span class="font-bold text-slate-900">${u.name}</span></div>`
                             : `<div class="flex items-center gap-2 pl-5"><span class="text-slate-400 font-bold">↳</span><span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">ТВП</span><span class="font-medium text-slate-800">${u.name}</span></div>`}
                     </td>
-                    <td class="py-2.5 px-4 text-slate-600 font-medium">${u.curator}</td>
+                    <td class="py-2.5 px-4 text-slate-600 font-medium">${escapeHtml(u.curator)}</td>
                     <td class="py-2.5 px-4">
                         <div class="flex items-center gap-2">
                             <div class="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -623,9 +714,9 @@ function renderActivitiesTab(container) {
         });
     });
 
-    const editable = canEdit();
+    const editable = canEdit() && isMonthEditable(state.selectedMonth);
     const deletable = canDelete();
-    const canAddAny = getEditableUnits().length > 0;
+    const canAddAny = editable && getEditableUnits().length > 0;
     const isLockedCurator = Boolean(state.syncUrl) && !isAdmin() && Boolean(state.currentUser?.name);
     const hasActionsCol = editable || deletable;
 
@@ -666,7 +757,7 @@ function renderActivitiesTab(container) {
                         <option value="motorola">Моніторинг бодікамер Motorola</option>
                         <option value="covert">Негласне спостереження</option>
                         <option value="briefing">Цільовий інструктаж</option>
-                        <option value="crosscheck">Перехресний аудит</option>
+                        ${!isLockedCurator ? '<option value="crosscheck">Перехресний аудит</option>' : ''}
                     </select>
                 </div>
                 <div>
@@ -674,7 +765,7 @@ function renderActivitiesTab(container) {
                     <input type="number" id="act-inline-count" min="1" max="50" value="2" required class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900">
                 </div>
                 <div class="sm:col-span-2 lg:col-span-5">
-                    <input type="text" id="act-inline-note" placeholder="Примітка / результат (наприклад: переглянуто 3 нічні зміни, зауваження щодо КУпАП)..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900">
+                    <input type="text" id="act-inline-note" maxlength="2000" placeholder="Примітка / результат (наприклад: переглянуто 3 нічні зміни, зауваження щодо КУпАП)..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900">
                 </div>
                 <div>
                     <button type="submit" class="w-full py-2 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors cursor-pointer">
@@ -694,7 +785,7 @@ function renderActivitiesTab(container) {
                 </div>
                 <select onchange="setNormFilterCurator(this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium text-slate-700 bg-slate-50 no-print">
                     <option value="all" ${state.normFilterCurator === 'all' ? 'selected' : ''}>Усі куратори</option>
-                    ${CURATORS.map(c => `<option value="${c}" ${state.normFilterCurator === c ? 'selected' : ''}>${c}</option>`).join('')}
+                    ${CURATORS.map(c => `<option value="${escapeHtml(c)}" ${state.normFilterCurator === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
                 </select>
             </div>
             <div class="overflow-x-auto">
@@ -723,7 +814,7 @@ function renderActivitiesTab(container) {
                 <div class="flex flex-wrap items-center gap-2 no-print">
                     <select onchange="setActFilter('curator', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50">
                         <option value="all" ${state.actFilterCurator === 'all' ? 'selected' : ''}>Усі куратори</option>
-                        ${CURATORS.map(c => `<option value="${c}" ${state.actFilterCurator === c ? 'selected' : ''}>${c}</option>`).join('')}
+                        ${CURATORS.map(c => `<option value="${escapeHtml(c)}" ${state.actFilterCurator === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
                     </select>
                     <select onchange="setActFilter('type', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50">
                         <option value="all" ${state.actFilterType === 'all' ? 'selected' : ''}>Усі типи заходів</option>
@@ -767,11 +858,11 @@ function renderActivitiesTab(container) {
                                     <td class="py-3 px-4">
                                         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${t.color}">${t.label}</span>
                                     </td>
-                                    <td class="py-3 px-4 text-center font-bold text-slate-900">${a.count}</td>
+                                    <td class="py-3 px-4 text-center font-bold text-slate-900">${Number(a.count) || 0}</td>
                                     <td class="py-3 px-4 text-slate-600 max-w-xs">${escapeHtml(a.note || '—')}</td>
                                     ${hasActionsCol ? `
                                     <td class="py-3 px-4 text-right no-print whitespace-nowrap">
-                                        ${canEditUnit(a.unitId) ? `
+                                        ${canEditRecord(a) ? `
                                         <button data-id="${escapeHtml(a.id)}" onclick="openEditActivityModal(this.dataset.id)" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer" title="Редагувати запис">
                                             <i data-lucide="pencil" class="w-4 h-4"></i>
                                         </button>` : ''}
@@ -801,8 +892,8 @@ function renderActivitiesTab(container) {
         }
         onUnitSelectChange(inlineUnitSel.value, 'act-inline-curator');
         if (isCuratorLocked()) {
-            document.getElementById('act-inline-curator').value = state.currentUser.name;
-        } else if (d) {
+            ensureSelectOption(document.getElementById('act-inline-curator'), state.currentUser.name);
+        } else if (d && CURATORS.includes(d.curator)) {
             document.getElementById('act-inline-curator').value = d.curator;
         }
     }
@@ -837,7 +928,7 @@ function renderClusterTab(container, clusterId) {
                     <h2 class="text-2xl font-extrabold tracking-tight">${cluster.name}</h2>
                     <p class="text-sm text-slate-300 mt-1 flex items-center gap-2">
                         <i data-lucide="user-check" class="w-4 h-4 text-amber-400 shrink-0"></i>
-                        <span><b class="text-white">${cluster.curatorsDesc}</b></span>
+                        <span><b class="text-white">${escapeHtml(cluster.curatorsDesc)}</b></span>
                     </p>
                 </div>
 
@@ -900,7 +991,7 @@ function renderUnitCard(u, isFeatured) {
                         </div>
                         <div class="text-xs text-slate-500 mt-1.5 flex items-center gap-1.5">
                             <i data-lucide="user" class="w-3.5 h-3.5 text-slate-400"></i>
-                            Куратор: <span class="font-semibold text-slate-700">${u.curator}</span>
+                            Куратор: <span class="font-semibold text-slate-700">${escapeHtml(u.curator)}</span>
                         </div>
                     </div>
 
@@ -967,7 +1058,7 @@ function renderUnitCard(u, isFeatured) {
                                             <span class="font-bold px-1.5 py-0.5 rounded text-[10px] shrink-0 ${isB ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}">${escapeHtml(c.code)}</span>
                                             <span class="text-slate-700 truncate">${crit ? crit.name : escapeHtml(c.code)}</span>
                                         </div>
-                                        <span class="font-bold shrink-0 ${isB ? 'text-emerald-600' : 'text-red-600'}">${isB ? '+' + c.points : formatNum(c.points)}</span>
+                                        <span class="font-bold shrink-0 ${isB ? 'text-emerald-600' : 'text-red-600'}">${isB ? '+' + formatNum(c.points) : formatNum(c.points)}</span>
                                     </div>
                                 `;
                             }).join('')}
@@ -981,7 +1072,7 @@ function renderUnitCard(u, isFeatured) {
                 <button onclick="openUnitModal('${u.id}')" class="flex-1 py-1.5 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer">
                     Деталі
                 </button>
-                ${canEditUnit(u.id) ? `
+                ${canEditUnit(u.id, state.selectedMonth) ? `
                 <button onclick="openCaseModal('${u.id}')" class="flex-1 py-1.5 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-[#d97706] border border-amber-200/80 text-xs font-semibold transition-colors cursor-pointer">
                     + Оцінка
                 </button>
@@ -1069,24 +1160,41 @@ export function onUnitSelectChange(unitId, curatorSelectId) {
     }
 }
 
-function getPreviousMonthKey(monthStr) {
-    const [y, m] = String(monthStr || '').split('-').map(Number);
-    if (!y || !m) return '';
-    const d = new Date(y, m - 2, 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-}
-
 function isCuratorLocked() {
     return Boolean(state.syncUrl) && !isAdmin() && Boolean(state.currentUser?.name);
 }
 
-function populateCaseFormSelects() {
+function ensureSelectOption(sel, value) {
+    if (!sel || !value) return;
+    const exists = Array.from(sel.options).some(opt => opt.value === value);
+    if (!exists) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = value;
+        sel.appendChild(opt);
+    }
+    sel.value = value;
+}
+
+function populateActivityTypeSelect(allowCrosscheck) {
+    const typeSel = document.getElementById('act-modal-type');
+    if (!typeSel) return;
+    const opts = [
+        ['motorola', 'Моніторинг бодікамер Motorola'],
+        ['covert', 'Негласне спостереження'],
+        ['briefing', 'Цільовий інструктаж']
+    ];
+    if (allowCrosscheck) opts.push(['crosscheck', 'Перехресний аудит']);
+    typeSel.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+}
+
+function populateCaseFormSelects(unitFilterMode = 'editable') {
     const unitSel = document.getElementById('case-unit');
-    unitSel.innerHTML = buildHierarchicalUnitOptionsHtml(false, true);
+    unitSel.innerHTML = buildHierarchicalUnitOptionsHtml(false, unitFilterMode);
 
     const curSel = document.getElementById('case-curator');
     curSel.innerHTML = CURATORS.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
-    curSel.disabled = isCuratorLocked();
+    curSel.disabled = unitFilterMode === 'foreign' || isCuratorLocked();
 
     const critSel = document.getElementById('case-criterion');
     critSel.innerHTML = BLOCKS.map(b => {
@@ -1122,7 +1230,11 @@ export function openCaseModal(unitId = null) {
         showToast('Увійдіть під обліковим записом для додавання оцінок', 'info');
         return;
     }
-    if (unitId && !canEditUnit(unitId)) {
+    if (!isMonthEditable(state.selectedMonth)) {
+        showToast('Цей місяць закрито для редагування кураторами (доступно лише адміністратору)', 'error');
+        return;
+    }
+    if (unitId && !canEditUnit(unitId, state.selectedMonth)) {
         showToast('Ви можете додавати оцінки лише по своїх закріплених підрозділах', 'error');
         return;
     }
@@ -1130,18 +1242,65 @@ export function openCaseModal(unitId = null) {
         showToast('За вами не закріплено жодного підрозділу — зверніться до адміністратора', 'error');
         return;
     }
+    state.caseModalMode = 'normal';
     state.editingCaseId = null;
     const titleEl = document.getElementById('case-modal-title');
     if (titleEl) titleEl.textContent = 'Додати оцінку (кейс)';
+    const submitEl = document.getElementById('case-submit-btn');
+    if (submitEl) submitEl.textContent = 'Зберегти оцінку';
+    toggleEl('case-audit-banner', false);
 
-    populateCaseFormSelects();
+    populateCaseFormSelects('editable');
     const unitSel = document.getElementById('case-unit');
     const targetUnitId = resolveDefaultUnitId(unitId);
     if (targetUnitId) unitSel.value = targetUnitId;
     const u = getUnitById(unitSel.value);
-    document.getElementById('case-curator').value = isCuratorLocked() ? state.currentUser.name : (u?.curator || CURATORS[0] || '');
+    ensureSelectOption(
+        document.getElementById('case-curator'),
+        isCuratorLocked() ? state.currentUser.name : (u?.curator || CURATORS[0] || '')
+    );
 
     document.getElementById('case-date').value = getDefaultDateForMonth(state.selectedMonth);
+    document.getElementById('case-source').value = 'Бодікамера Motorola';
+    document.getElementById('case-repeat').checked = false;
+    document.getElementById('case-comment').value = '';
+    updateCasePointsPreview(true);
+
+    const m = document.getElementById('modal-case');
+    m.classList.remove('hidden');
+    m.classList.add('flex');
+    if (window.lucide) window.lucide.createIcons();
+}
+
+export function openAuditModal(unitId = null) {
+    if (!state.syncUrl || !state.currentUser) {
+        showToast('Увійдіть під обліковим записом для подачі перехресного аудиту', 'info');
+        return;
+    }
+    const foreign = getForeignUnits();
+    if (foreign.length === 0) {
+        showToast('Немає доступних підрозділів для перехресного аудиту', 'error');
+        return;
+    }
+    state.caseModalMode = 'audit';
+    state.editingCaseId = null;
+    const titleEl = document.getElementById('case-modal-title');
+    if (titleEl) titleEl.textContent = 'Подати перехресний аудит';
+    const submitEl = document.getElementById('case-submit-btn');
+    if (submitEl) submitEl.textContent = 'Подати на погодження';
+    toggleEl('case-audit-banner', true);
+
+    populateCaseFormSelects('foreign');
+    const unitSel = document.getElementById('case-unit');
+    const targetId = (unitId && foreign.some(x => x.id === unitId)) ? unitId : foreign[0].id;
+    unitSel.value = targetId;
+    const u = getUnitById(unitSel.value);
+    ensureSelectOption(document.getElementById('case-curator'), u?.curator || '');
+
+    document.getElementById('case-date').value = isMonthEditable(state.selectedMonth)
+        ? getDefaultDateForMonth(state.selectedMonth)
+        : getLocalTodayISO();
+    document.getElementById('case-source').value = 'Бодікамера Motorola';
     document.getElementById('case-repeat').checked = false;
     document.getElementById('case-comment').value = '';
     updateCasePointsPreview(true);
@@ -1159,19 +1318,23 @@ export function openEditCaseModal(caseId) {
     }
     const existing = state.cases.find(c => c.id === caseId);
     if (!existing) return;
-    if (!canEditUnit(existing.unitId)) {
-        showToast('Ви можете редагувати оцінки лише по своїх закріплених підрозділах', 'error');
+    if (!canEditRecord(existing)) {
+        showToast('Редагування заборонено (перехресний аудит, чужий підрозділ або закритий місяць)', 'error');
         return;
     }
+    state.caseModalMode = 'normal';
     state.editingCaseId = caseId;
     const titleEl = document.getElementById('case-modal-title');
     if (titleEl) titleEl.textContent = 'Редагувати оцінку (кейс)';
+    const submitEl = document.getElementById('case-submit-btn');
+    if (submitEl) submitEl.textContent = 'Зберегти оцінку';
+    toggleEl('case-audit-banner', false);
 
-    populateCaseFormSelects();
+    populateCaseFormSelects('editable');
     document.getElementById('case-date').value = existing.date || getDefaultDateForMonth(state.selectedMonth);
-    document.getElementById('case-source').value = existing.source || 'Бодікамера Motorola';
+    ensureSelectOption(document.getElementById('case-source'), existing.source || 'Бодікамера Motorola');
     document.getElementById('case-unit').value = existing.unitId;
-    document.getElementById('case-curator').value = existing.curator;
+    ensureSelectOption(document.getElementById('case-curator'), existing.curator);
     document.getElementById('case-criterion').value = existing.code;
     document.getElementById('case-repeat').checked = Boolean(existing.isRepeat);
     document.getElementById('case-comment').value = existing.comment || '';
@@ -1246,17 +1409,9 @@ export function updateCasePointsPreview(autoDetectRepeat = false) {
 
 export async function submitCaseForm(e) {
     e.preventDefault();
-    if (!canEdit()) {
-        showToast('Увійдіть під обліковим записом для внесення змін', 'error');
-        return;
-    }
     const date = document.getElementById('case-date').value;
+    const month = date.slice(0, 7);
     const unitId = document.getElementById('case-unit').value;
-    if (!canEditUnit(unitId)) {
-        showToast('Ви можете вносити оцінки лише по своїх закріплених підрозділах', 'error');
-        return;
-    }
-    const curator = isCuratorLocked() ? state.currentUser.name : document.getElementById('case-curator').value;
     const code = document.getElementById('case-criterion').value;
     const source = document.getElementById('case-source').value;
     const isRepeat = document.getElementById('case-repeat').checked;
@@ -1265,12 +1420,58 @@ export async function submitCaseForm(e) {
     const crit = getCriterionByCode(code);
     if (!crit) return;
     const finalPoints = (crit.points < 0 && isRepeat) ? crit.points * 1.5 : crit.points;
+
+    if (state.caseModalMode === 'audit') {
+        if (!isMonthEditable(month)) {
+            showToast('Цей місяць вже закрито для внесення даних кураторами', 'error');
+            return;
+        }
+        const btn = document.getElementById('case-submit-btn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Відправка...'; }
+        try {
+            await apiSubmitAudit({
+                date,
+                month,
+                unitId,
+                code,
+                source,
+                isRepeat: crit.points < 0 ? isRepeat : false,
+                points: finalPoints,
+                comment
+            });
+            closeModal('modal-case');
+            renderCurrentView();
+            showToast('Перехресний аудит подано на погодження адміністратору', 'success');
+        } catch (err) {
+            showToast('Помилка: ' + err.message, 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                if (state.caseModalMode === 'audit') btn.textContent = 'Подати на погодження';
+            }
+        }
+        return;
+    }
+
+    if (!canEdit()) {
+        showToast('Увійдіть під обліковим записом для внесення змін', 'error');
+        return;
+    }
+    if (!canEditUnit(unitId, month)) {
+        showToast('Збереження заборонено (чужий підрозділ або закритий місяць)', 'error');
+        return;
+    }
+    const curator = isCuratorLocked() ? state.currentUser.name : document.getElementById('case-curator').value;
     const now = new Date().toISOString();
 
     let record;
     if (state.editingCaseId) {
         const idx = state.cases.findIndex(c => c.id === state.editingCaseId);
         const prev = idx >= 0 ? state.cases[idx] : null;
+        if (prev && !canEditRecord(prev)) {
+            showToast('Редагування цього запису заборонено', 'error');
+            return;
+        }
         record = {
             id: state.editingCaseId,
             date,
@@ -1319,7 +1520,11 @@ export function openActivityModal(unitId = null) {
         showToast('Увійдіть під обліковим записом для фіксації заходів', 'info');
         return;
     }
-    if (unitId && !canEditUnit(unitId)) {
+    if (!isMonthEditable(state.selectedMonth)) {
+        showToast('Цей місяць закрито для редагування кураторами (доступно лише адміністратору)', 'error');
+        return;
+    }
+    if (unitId && !canEditUnit(unitId, state.selectedMonth)) {
         showToast('Ви можете фіксувати заходи лише по своїх закріплених підрозділах', 'error');
         return;
     }
@@ -1343,9 +1548,10 @@ export function openActivityModal(unitId = null) {
     const targetUnitId = resolveDefaultUnitId(unitId);
     if (targetUnitId) unitSel.value = targetUnitId;
     onUnitSelectChange(unitSel.value, 'act-modal-curator');
-    if (isCuratorLocked()) curSel.value = state.currentUser.name;
+    if (isCuratorLocked()) ensureSelectOption(curSel, state.currentUser.name);
 
     document.getElementById('act-modal-date').value = getDefaultDateForMonth(state.selectedMonth);
+    populateActivityTypeSelect(!isCuratorLocked());
     document.getElementById('act-modal-type').value = 'motorola';
     document.getElementById('act-modal-count').value = 1;
     document.getElementById('act-modal-note').value = '';
@@ -1363,8 +1569,8 @@ export function openEditActivityModal(actId) {
     }
     const existing = state.activities.find(a => a.id === actId);
     if (!existing) return;
-    if (!canEditUnit(existing.unitId)) {
-        showToast('Ви можете редагувати заходи лише по своїх закріплених підрозділах', 'error');
+    if (!canEditRecord(existing)) {
+        showToast('Редагування заборонено (перехресний аудит, чужий підрозділ або закритий місяць)', 'error');
         return;
     }
     state.editingActivityId = actId;
@@ -1382,7 +1588,8 @@ export function openEditActivityModal(actId) {
 
     document.getElementById('act-modal-date').value = existing.date || getDefaultDateForMonth(state.selectedMonth);
     unitSel.value = existing.unitId;
-    curSel.value = isCuratorLocked() ? state.currentUser.name : existing.curator;
+    ensureSelectOption(curSel, isCuratorLocked() ? state.currentUser.name : existing.curator);
+    populateActivityTypeSelect(!isCuratorLocked() || existing.type === 'crosscheck');
     document.getElementById('act-modal-type').value = existing.type || 'motorola';
     document.getElementById('act-modal-count').value = existing.count || 1;
     document.getElementById('act-modal-note').value = existing.note || '';
@@ -1401,13 +1608,17 @@ export async function submitActivityForm(e, prefix) {
     }
     const date = document.getElementById(`act-${prefix}-date`).value;
     const unitId = document.getElementById(`act-${prefix}-unit`).value;
-    if (!canEditUnit(unitId)) {
-        showToast('Ви можете фіксувати заходи лише по своїх закріплених підрозділах', 'error');
+    if (!canEditUnit(unitId, date.slice(0, 7))) {
+        showToast('Збереження заборонено (чужий підрозділ або закритий місяць)', 'error');
         return;
     }
     const curator = isCuratorLocked() ? state.currentUser.name : document.getElementById(`act-${prefix}-curator`).value;
     const type = document.getElementById(`act-${prefix}-type`).value;
-    const count = Math.max(1, parseInt(document.getElementById(`act-${prefix}-count`).value, 10) || 1);
+    if (isCuratorLocked() && type === 'crosscheck') {
+        showToast('Перехресний аудит подається через окрему кнопку «Перехресний аудит»', 'error');
+        return;
+    }
+    const count = Math.min(50, Math.max(1, parseInt(document.getElementById(`act-${prefix}-count`).value, 10) || 1));
     const note = document.getElementById(`act-${prefix}-note`).value.trim();
     const now = new Date().toISOString();
 
@@ -1415,6 +1626,10 @@ export async function submitActivityForm(e, prefix) {
     if (prefix === 'modal' && state.editingActivityId) {
         const idx = state.activities.findIndex(a => a.id === state.editingActivityId);
         const prev = idx >= 0 ? state.activities[idx] : null;
+        if (prev && !canEditRecord(prev)) {
+            showToast('Редагування цього запису заборонено', 'error');
+            return;
+        }
         record = {
             id: state.editingActivityId,
             date,
@@ -1460,6 +1675,10 @@ export async function submitActivityForm(e, prefix) {
 }
 
 export function openSyncModal() {
+    if (state.syncUrl && !isAdmin()) {
+        syncNow(false);
+        return;
+    }
     document.getElementById('sync-url-input').value = state.syncUrl || '';
     updateAuthUI();
     const m = document.getElementById('modal-sync');
@@ -1507,7 +1726,7 @@ function renderUnitModalContent(unitId) {
                 ${!u.isInspected ? `<span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">Не перевірявся</span>` : ''}
             </div>
             <div class="text-xs text-slate-500 mt-1">
-                ${CLUSTERS[u.cluster].name} · Куратор: <b class="text-slate-700">${u.curator}</b> · Ранг в області: <b class="text-slate-900">#${u.rank}</b>
+                ${escapeHtml(CLUSTERS[u.cluster].name)} · Куратор: <b class="text-slate-700">${escapeHtml(u.curator)}</b> · Ранг в області: <b class="text-slate-900">#${u.rank}</b>
             </div>
         </div>
         <button onclick="closeUnitModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 shrink-0 cursor-pointer">
@@ -1547,7 +1766,7 @@ function renderUnitModalContent(unitId) {
                 </button>
             </div>
             <div class="flex items-center gap-2">
-                ${canEditUnit(u.id) ? `
+                ${canEditUnit(u.id, state.selectedMonth) ? `
                 <button onclick="openCaseModal('${u.id}')" class="px-3 py-1.5 rounded-lg bg-[#d97706] hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer">+ Оцінка</button>
                 <button onclick="openActivityModal('${u.id}')" class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer">+ Захід</button>
                 ` : ''}
@@ -1561,20 +1780,22 @@ function renderUnitModalContent(unitId) {
                 ` : u.cases.map(c => {
                     const crit = getCriterionByCode(c.code);
                     const isBonus = c.points > 0;
+                    const ca = parseCrossAuditComment(c.comment);
                     return `
-                        <div class="p-3.5 rounded-xl border border-slate-200/80 bg-slate-50/50 flex items-start justify-between gap-3">
+                        <div class="p-3.5 rounded-xl border ${ca.isCrossAudit ? 'border-indigo-200 bg-indigo-50/40' : 'border-slate-200/80 bg-slate-50/50'} flex items-start justify-between gap-3">
                             <div class="min-w-0">
                                 <div class="flex items-center gap-2 flex-wrap">
                                     <span class="text-xs font-bold px-2 py-0.5 rounded-md ${isBonus ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}">${escapeHtml(c.code)}</span>
                                     <span class="text-sm font-semibold text-slate-900">${crit ? crit.name : escapeHtml(c.code)}</span>
                                     ${c.isRepeat ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-600 text-white">×1.5 повторне</span>` : ''}
+                                    ${ca.isCrossAudit ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-600 text-white">Перехресний аудит · ${escapeHtml(ca.auditor)}</span>` : ''}
                                 </div>
                                 <div class="text-xs text-slate-500 mt-1">${formatDateUA(c.date)} · ${escapeHtml(c.source)} · Куратор: <b>${escapeHtml(c.curator)}</b></div>
-                                ${c.comment ? `<div class="text-xs text-slate-700 mt-1.5 bg-white p-2 rounded-lg border border-slate-100">${escapeHtml(c.comment)}</div>` : ''}
+                                ${ca.text ? `<div class="text-xs text-slate-700 mt-1.5 bg-white p-2 rounded-lg border border-slate-100">${escapeHtml(ca.text)}</div>` : ''}
                             </div>
                             <div class="flex items-center gap-1.5 shrink-0">
-                                <span class="text-base font-extrabold mr-1 ${isBonus ? 'text-emerald-600' : 'text-red-600'}">${isBonus ? '+' + c.points : formatNum(c.points)}</span>
-                                ${canEditUnit(u.id) ? `
+                                <span class="text-base font-extrabold mr-1 ${isBonus ? 'text-emerald-600' : 'text-red-600'}">${isBonus ? '+' + formatNum(c.points) : formatNum(c.points)}</span>
+                                ${canEditRecord(c) ? `
                                 <button data-id="${escapeHtml(c.id)}" onclick="openEditCaseModal(this.dataset.id)" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer" title="Редагувати оцінку">
                                     <i data-lucide="pencil" class="w-4 h-4"></i>
                                 </button>` : ''}
@@ -1598,13 +1819,13 @@ function renderUnitModalContent(unitId) {
                             <div>
                                 <div class="flex items-center gap-2 flex-wrap">
                                     <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full border ${t.color}">${t.label}</span>
-                                    <span class="text-xs font-bold text-slate-800">Кількість: ${a.count}</span>
+                                    <span class="text-xs font-bold text-slate-800">Кількість: ${Number(a.count) || 0}</span>
                                 </div>
                                 <div class="text-xs text-slate-500 mt-1">${formatDateUA(a.date)} · Куратор: <b>${escapeHtml(a.curator)}</b></div>
                                 ${a.note ? `<div class="text-xs text-slate-700 mt-1.5">${escapeHtml(a.note)}</div>` : ''}
                             </div>
                             <div class="flex items-center gap-1 shrink-0">
-                                ${canEditUnit(u.id) ? `
+                                ${canEditRecord(a) ? `
                                 <button data-id="${escapeHtml(a.id)}" onclick="openEditActivityModal(this.dataset.id)" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer" title="Редагувати захід">
                                     <i data-lucide="pencil" class="w-4 h-4"></i>
                                 </button>` : ''}
@@ -1627,7 +1848,10 @@ export function closeUnitModal() {
 }
 
 export function closeModal(id) {
-    if (id === 'modal-case') state.editingCaseId = null;
+    if (id === 'modal-case') {
+        state.editingCaseId = null;
+        state.caseModalMode = 'normal';
+    }
     if (id === 'modal-activity') state.editingActivityId = null;
     if (id === 'modal-user') state.editingUserLogin = null;
     const m = document.getElementById(id);
@@ -1730,6 +1954,10 @@ export function switchTab(tabId) {
         showToast('Розділ доступний лише адміністратору', 'error');
         return;
     }
+    if (tabId === 'audits' && (!state.syncUrl || !state.currentUser)) {
+        showToast('Увійдіть під обліковим записом для перегляду перехресних аудитів', 'info');
+        return;
+    }
     state.activeTab = tabId;
     const sb = document.getElementById('sidebar');
     const ov = document.getElementById('sidebar-overlay');
@@ -1740,6 +1968,8 @@ export function switchTab(tabId) {
     renderCurrentView();
     if (tabId === 'admin') {
         refreshAdminUsers();
+    } else if (tabId === 'audits') {
+        refreshAudits();
     }
 }
 
@@ -1787,6 +2017,7 @@ export function clearDemoData() {
 }
 
 export function onEmptyBannerDemoClick() {
+    if (!canDelete()) return;
     const hasDemo = state.cases.some(c => String(c.id).startsWith('demo_')) ||
         state.activities.some(a => String(a.id).startsWith('demo_'));
     if (hasDemo) {
@@ -1799,6 +2030,7 @@ export function onEmptyBannerDemoClick() {
 }
 
 export function requestLoadDemo() {
+    if (!canDelete()) return;
     const hasDemo = state.cases.some(c => String(c.id).startsWith('demo_')) ||
         state.activities.some(a => String(a.id).startsWith('demo_'));
     if (hasDemo) {
@@ -2065,6 +2297,7 @@ function renderAdminTab(container) {
                                 <span class="font-semibold text-slate-800">${u.name}</span>
                             </div>
                             <select data-unit-id="${u.id}" data-cluster="${clusterId}" class="admin-unit-curator px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium text-slate-800 bg-slate-50 focus:outline-none focus:border-[#d97706] min-w-[200px]">
+                                <option value="" ${!u.curator ? 'selected' : ''}>— Не призначено —</option>
                                 ${curatorOptions.map(c => `<option value="${escapeHtml(c)}" ${u.curator === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
                             </select>
                         </div>
@@ -2161,6 +2394,7 @@ export function openUserModal(login = null) {
         loginInput.disabled = true;
         nameInput.value = existing.name;
         roleSelect.value = existing.role;
+        roleSelect.disabled = existing.login === state.currentUser?.login;
         hintEl.classList.add('hidden');
     } else {
         state.editingUserLogin = null;
@@ -2169,6 +2403,7 @@ export function openUserModal(login = null) {
         loginInput.disabled = false;
         nameInput.value = '';
         roleSelect.value = 'curator';
+        roleSelect.disabled = false;
         hintEl.classList.remove('hidden');
     }
 
@@ -2274,4 +2509,393 @@ export async function saveUnitsAssignments() {
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Зберегти закріплення'; }
     }
+}
+
+
+// =========================================================================
+// TAB: CASES REGISTRY (ALL CASES ACROSS OBLAST FOR SELECTED MONTH)
+// =========================================================================
+
+function filterMonthCases(monthCases) {
+    let list = monthCases;
+    if (state.caseFilterUnit !== 'all') list = list.filter(c => c.unitId === state.caseFilterUnit);
+    if (state.caseFilterCurator !== 'all') list = list.filter(c => c.curator === state.caseFilterCurator);
+    if (state.caseFilterBlock !== 'all') {
+        list = list.filter(c => getCriterionByCode(c.code)?.block === state.caseFilterBlock);
+    }
+    if (state.caseFilterKind === 'penalty') list = list.filter(c => Number(c.points) < 0);
+    else if (state.caseFilterKind === 'bonus') list = list.filter(c => Number(c.points) > 0);
+    else if (state.caseFilterKind === 'audit') list = list.filter(c => parseCrossAuditComment(c.comment).isCrossAudit);
+
+    if (state.caseSearchQuery.trim()) {
+        const q = state.caseSearchQuery.toLowerCase().trim();
+        list = list.filter(c => {
+            const u = getUnitById(c.unitId);
+            const crit = getCriterionByCode(c.code);
+            return String(c.code || '').toLowerCase().includes(q) ||
+                String(c.comment || '').toLowerCase().includes(q) ||
+                String(c.curator || '').toLowerCase().includes(q) ||
+                String(u?.name || '').toLowerCase().includes(q) ||
+                String(crit?.name || '').toLowerCase().includes(q);
+        });
+    }
+    return list;
+}
+
+function buildCasesTableRowsHtml(filteredCases, hasActionsCol, deletable) {
+    if (filteredCases.length === 0) {
+        return `<tr><td colspan="${hasActionsCol ? 7 : 6}" class="py-10 text-center text-slate-400">Оцінок за обраними фільтрами немає</td></tr>`;
+    }
+    return filteredCases.map(c => {
+        const u = getUnitById(c.unitId);
+        const crit = getCriterionByCode(c.code);
+        const isBonus = Number(c.points) > 0;
+        const ca = parseCrossAuditComment(c.comment);
+        const rowEditable = canEditRecord(c);
+        return `
+            <tr class="${ca.isCrossAudit ? 'bg-indigo-50/30' : ''} hover:bg-slate-50/80">
+                <td class="py-3 px-4 font-medium text-slate-700 whitespace-nowrap">${formatDateUA(c.date)}</td>
+                <td class="py-3 px-4 font-semibold text-slate-900">
+                    <button data-unit="${escapeHtml(c.unitId)}" onclick="openUnitModal(this.dataset.unit)" class="print-keep text-left hover:text-[#d97706] transition-colors cursor-pointer">
+                        ${u ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded mr-1.5 ${u.isHub ? 'bg-[#0f172a] text-amber-400' : 'bg-slate-100 text-slate-600'}">${u.isHub ? 'КУЩ' : 'ТВП'}</span>${escapeHtml(u.name)}` : escapeHtml(c.unitId)}
+                    </button>
+                </td>
+                <td class="py-3 px-4 font-medium text-slate-700 whitespace-nowrap">${escapeHtml(c.curator)}</td>
+                <td class="py-3 px-4">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="font-bold px-1.5 py-0.5 rounded text-[11px] ${isBonus ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}">${escapeHtml(c.code)}</span>
+                        <span class="font-medium text-slate-800">${crit ? crit.name : escapeHtml(c.code)}</span>
+                        ${c.isRepeat ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-600 text-white">×1.5</span>` : ''}
+                        ${ca.isCrossAudit ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-600 text-white">Аудит: ${escapeHtml(ca.auditor)}</span>` : ''}
+                    </div>
+                    <div class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(c.source || '')}</div>
+                </td>
+                <td class="py-3 px-4 text-center font-extrabold whitespace-nowrap ${isBonus ? 'text-emerald-600' : 'text-red-600'}">
+                    ${isBonus ? '+' + formatNum(c.points) : formatNum(c.points)}
+                </td>
+                <td class="py-3 px-4 text-slate-600 max-w-xs">${escapeHtml(ca.text || '—')}</td>
+                ${hasActionsCol ? `
+                <td class="py-3 px-4 text-right no-print whitespace-nowrap">
+                    ${rowEditable ? `
+                    <button data-id="${escapeHtml(c.id)}" onclick="openEditCaseModal(this.dataset.id)" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer" title="Редагувати оцінку">
+                        <i data-lucide="pencil" class="w-4 h-4"></i>
+                    </button>` : ''}
+                    ${deletable ? `
+                    <button data-id="${escapeHtml(c.id)}" onclick="requestDeleteCase(this.dataset.id)" class="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer" title="Видалити оцінку">
+                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                    </button>` : ''}
+                </td>` : ''}
+            </tr>
+        `;
+    }).join('');
+}
+
+function renderCasesTab(container) {
+    const monthCases = getMonthCases();
+    const filtered = filterMonthCases(monthCases);
+    const editable = canEdit() && isMonthEditable(state.selectedMonth);
+    const deletable = canDelete();
+    const hasActionsCol = editable || deletable;
+
+    const penCount = filtered.filter(c => Number(c.points) < 0).length;
+    const bonCount = filtered.filter(c => Number(c.points) > 0).length;
+    const audCount = filtered.filter(c => parseCrossAuditComment(c.comment).isCrossAudit).length;
+
+    container.innerHTML = `
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm card-print">
+                <div class="text-xs font-semibold text-slate-500 uppercase">Усього кейсів (за фільтром)</div>
+                <div id="cases-kpi-total" class="text-2xl font-extrabold text-slate-900 mt-1">${filtered.length}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm border-l-4 border-l-red-500 card-print">
+                <div class="text-xs font-semibold text-red-700 uppercase">Порушень / Штрафів</div>
+                <div id="cases-kpi-penalties" class="text-2xl font-extrabold text-red-600 mt-1">${penCount}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm border-l-4 border-l-emerald-500 card-print">
+                <div class="text-xs font-semibold text-emerald-700 uppercase">Бонусів / Перехресних аудитів</div>
+                <div class="text-2xl font-extrabold text-emerald-600 mt-1"><span id="cases-kpi-bonuses">${bonCount}</span> <span class="text-sm font-semibold text-indigo-600 ml-2">· аудитів: <span id="cases-kpi-audits">${audCount}</span></span></div>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden card-print">
+            <div class="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                <h3 class="font-bold text-slate-900 text-sm">Реєстр оцінок за ${getMonthLabel(state.selectedMonth)} (<span id="cases-table-count">${filtered.length}</span>)</h3>
+                <div class="flex flex-wrap items-center gap-2 no-print">
+                    <select id="case-filter-unit-sel" onchange="setCaseFilter('unit', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50 max-w-[200px]">
+                        ${buildHierarchicalUnitOptionsHtml(true)}
+                    </select>
+                    <select onchange="setCaseFilter('curator', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50">
+                        <option value="all" ${state.caseFilterCurator === 'all' ? 'selected' : ''}>Усі куратори</option>
+                        ${CURATORS.map(c => `<option value="${escapeHtml(c)}" ${state.caseFilterCurator === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+                    </select>
+                    <select onchange="setCaseFilter('block', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50">
+                        <option value="all" ${state.caseFilterBlock === 'all' ? 'selected' : ''}>Усі блоки</option>
+                        ${BLOCKS.map(b => `<option value="${b.id}" ${state.caseFilterBlock === b.id ? 'selected' : ''}>${b.short}</option>`).join('')}
+                    </select>
+                    <select onchange="setCaseFilter('kind', this.value)" class="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-slate-50">
+                        <option value="all" ${state.caseFilterKind === 'all' ? 'selected' : ''}>Штрафи та бонуси</option>
+                        <option value="penalty" ${state.caseFilterKind === 'penalty' ? 'selected' : ''}>Лише штрафи</option>
+                        <option value="bonus" ${state.caseFilterKind === 'bonus' ? 'selected' : ''}>Лише бонуси</option>
+                        <option value="audit" ${state.caseFilterKind === 'audit' ? 'selected' : ''}>Перехресний аудит</option>
+                    </select>
+                    <div class="relative">
+                        <i data-lucide="search" class="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+                        <input type="text" id="case-search-input" value="${escapeHtml(state.caseSearchQuery)}" oninput="setCaseSearchQuery(this.value)" placeholder="Пошук по суті чи коду..." class="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#d97706] w-44">
+                    </div>
+                </div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                    <thead>
+                        <tr class="bg-slate-50/80 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <th class="py-3 px-4">Дата</th>
+                            <th class="py-3 px-4">Підрозділ</th>
+                            <th class="py-3 px-4">Куратор</th>
+                            <th class="py-3 px-4">Критерій</th>
+                            <th class="py-3 px-4 text-center">Бал</th>
+                            <th class="py-3 px-4">Суть кейсу</th>
+                            ${hasActionsCol ? `<th class="py-3 px-4 text-right no-print">Дія</th>` : ''}
+                        </tr>
+                    </thead>
+                    <tbody id="cases-table-body" class="divide-y divide-slate-100 text-xs">
+                        ${buildCasesTableRowsHtml(filtered, hasActionsCol, deletable)}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    `;
+
+    const unitSel = document.getElementById('case-filter-unit-sel');
+    if (unitSel) unitSel.value = state.caseFilterUnit;
+}
+
+export function setCaseFilter(field, val) {
+    if (field === 'unit') state.caseFilterUnit = val;
+    if (field === 'curator') state.caseFilterCurator = val;
+    if (field === 'block') state.caseFilterBlock = val;
+    if (field === 'kind') state.caseFilterKind = val;
+    renderCurrentView();
+}
+
+export function setCaseSearchQuery(val) {
+    state.caseSearchQuery = val;
+    const tbody = document.getElementById('cases-table-body');
+    if (tbody && state.activeTab === 'cases') {
+        const filtered = filterMonthCases(getMonthCases());
+        const editable = canEdit() && isMonthEditable(state.selectedMonth);
+        const deletable = canDelete();
+        tbody.innerHTML = buildCasesTableRowsHtml(filtered, editable || deletable, deletable);
+        const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        setTxt('cases-kpi-total', filtered.length);
+        setTxt('cases-kpi-penalties', filtered.filter(c => Number(c.points) < 0).length);
+        setTxt('cases-kpi-bonuses', filtered.filter(c => Number(c.points) > 0).length);
+        setTxt('cases-kpi-audits', filtered.filter(c => parseCrossAuditComment(c.comment).isCrossAudit).length);
+        setTxt('cases-table-count', filtered.length);
+        if (window.lucide) window.lucide.createIcons();
+        return;
+    }
+    renderCurrentView();
+}
+
+// =========================================================================
+// TAB: CROSS-AUDITS (SUBMIT -> CURATOR REPLY -> ADMIN APPROVE / REJECT)
+// =========================================================================
+
+export async function refreshAudits() {
+    if (!state.syncUrl || !state.currentUser) return;
+    try {
+        await apiListAudits();
+        updateNavActiveState();
+        if (state.activeTab === 'audits') {
+            renderAuditsTab(document.getElementById('main-content'));
+            if (window.lucide) window.lucide.createIcons();
+        }
+    } catch (err) {
+        showToast('Не вдалося оновити перехресні аудити: ' + err.message, 'error');
+    }
+}
+
+export function setAuditFilter(status) {
+    state.auditFilterStatus = status;
+    renderCurrentView();
+}
+
+function renderAuditsTab(container) {
+    const all = state.audits || [];
+    const pendingCnt = all.filter(a => a.status === 'pending').length;
+    const approvedCnt = all.filter(a => a.status === 'approved').length;
+    const rejectedCnt = all.filter(a => a.status === 'rejected').length;
+
+    const list = state.auditFilterStatus === 'all'
+        ? all
+        : all.filter(a => a.status === state.auditFilterStatus);
+
+    const admin = isAdmin();
+    const myName = state.currentUser?.name || '';
+
+    const cardsHtml = list.length === 0 ? `
+        <div class="bg-white rounded-2xl border border-slate-200/80 p-10 text-center text-slate-400 text-sm">
+            Заявок перехресного аудиту за обраним фільтром поки немає.
+        </div>
+    ` : list.map(a => {
+        const u = getUnitById(a.unitId);
+        const crit = getCriterionByCode(a.code);
+        const isBonus = Number(a.points) > 0;
+        const isTargetCurator = a.unitCurator === myName;
+        const canReply = a.status === 'pending' && (isTargetCurator || admin);
+
+        let statusBadge = `<span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold">На розгляді</span>`;
+        if (a.status === 'approved') {
+            statusBadge = `<span class="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold">Погоджено · у рейтингу</span>`;
+        } else if (a.status === 'rejected') {
+            statusBadge = `<span class="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 border border-slate-300 text-[11px] font-bold">Відхилено (архів)</span>`;
+        }
+
+        return `
+            <div class="bg-white rounded-2xl border ${a.status === 'pending' ? 'border-indigo-200 ring-1 ring-indigo-100' : 'border-slate-200/80'} shadow-sm p-5 space-y-3">
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                    <div class="space-y-1">
+                        <div class="flex items-center gap-2 flex-wrap">
+                            ${statusBadge}
+                            <span class="font-bold px-2 py-0.5 rounded text-xs ${isBonus ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}">${escapeHtml(a.code)}</span>
+                            <span class="font-bold text-slate-900 text-sm">${crit ? crit.name : escapeHtml(a.code)}</span>
+                            ${a.isRepeat ? `<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-600 text-white">×1.5</span>` : ''}
+                        </div>
+                        <div class="text-xs text-slate-500">
+                            Підрозділ: <b class="text-slate-800">${u ? u.name : escapeHtml(a.unitId)}</b> (куратор: <b>${escapeHtml(a.unitCurator)}</b>)
+                            · Дата: <b>${formatDateUA(a.date)}</b> · ${escapeHtml(a.source)}
+                        </div>
+                        <div class="text-xs text-indigo-700 font-medium">
+                            Провів перехресний аудит: <b>${escapeHtml(a.authorName)}</b>
+                        </div>
+                    </div>
+                    <div class="text-right shrink-0">
+                        <span class="text-xl font-extrabold ${isBonus ? 'text-emerald-600' : 'text-red-600'}">${isBonus ? '+' + formatNum(a.points) : formatNum(a.points)}</span>
+                        <div class="text-[10px] text-slate-400">балів</div>
+                    </div>
+                </div>
+
+                ${a.comment ? `
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-800">
+                        <div class="text-[10px] font-bold uppercase text-slate-400 mb-1">Суть аудиту</div>
+                        ${escapeHtml(a.comment)}
+                    </div>
+                ` : ''}
+
+                <!-- Curator Explanation -->
+                ${a.curatorReply ? `
+                    <div class="p-3 rounded-xl bg-blue-50/70 border border-blue-200/70 text-xs text-blue-950">
+                        <div class="text-[10px] font-bold uppercase text-blue-600 mb-1">Пояснення куратора підрозділу (${escapeHtml(a.unitCurator)})</div>
+                        ${escapeHtml(a.curatorReply)}
+                    </div>
+                ` : ''}
+
+                ${canReply ? `
+                    <div class="flex flex-col sm:flex-row gap-2 pt-1">
+                        <input type="text" id="audit-reply-${escapeHtml(a.id)}" maxlength="2000" value="${escapeHtml(a.curatorReply || '')}" placeholder="Додати пояснення або коментар куратора підрозділу..." class="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-blue-500">
+                        <button id="audit-reply-btn-${escapeHtml(a.id)}" data-id="${escapeHtml(a.id)}" onclick="submitAuditReply(this.dataset.id)" class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50">
+                            Зберегти пояснення
+                        </button>
+                    </div>
+                ` : ''}
+
+                <!-- Admin Decision -->
+                ${a.status !== 'pending' && (a.adminComment || a.reviewedBy) ? `
+                    <div class="p-3 rounded-xl ${a.status === 'approved' ? 'bg-emerald-50/70 border-emerald-200' : 'bg-slate-100 border-slate-200'} border text-xs">
+                        <span class="font-bold">${a.status === 'approved' ? 'Погодив' : 'Відхилив'}:</span> ${escapeHtml(a.reviewedBy || 'Адміністратор')}
+                        ${a.adminComment ? `<div class="mt-1 text-slate-700">Коментар: ${escapeHtml(a.adminComment)}</div>` : ''}
+                    </div>
+                ` : ''}
+
+                ${admin && a.status === 'pending' ? `
+                    <div class="pt-2 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input type="text" id="audit-admin-note-${escapeHtml(a.id)}" maxlength="2000" placeholder="Коментар адміністратора (необов’язково)..." class="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900">
+                        <div class="flex items-center gap-2 shrink-0">
+                            <button id="audit-approve-btn-${escapeHtml(a.id)}" data-id="${escapeHtml(a.id)}" onclick="submitAuditReview(this.dataset.id, 'approved')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
+                                Погодити
+                            </button>
+                            <button id="audit-reject-btn-${escapeHtml(a.id)}" data-id="${escapeHtml(a.id)}" onclick="submitAuditReview(this.dataset.id, 'rejected')" class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
+                                Відхилити
+                            </button>
+                        </div>
+                    </div>
+                ` : ''}
+            </div>
+        `;
+    }).join('');
+
+    container.innerHTML = `
+        <div class="bg-[#0f172a] rounded-2xl p-5 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+                <h2 class="text-lg font-bold flex items-center gap-2">
+                    <i data-lucide="scale" class="w-5 h-5 text-indigo-400"></i>
+                    Перехресний аудит підрозділів
+                </h2>
+                <p class="text-xs text-slate-300 mt-1">
+                    Відображаються заявки за всі місяці. Заявки на розгляді не впливають на рейтинг до погодження адміністратором. Відхилені заявки зберігаються тут в історії.
+                </p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <button onclick="refreshAudits()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer">
+                    <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                    Оновити
+                </button>
+                <button onclick="openAuditModal()" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm cursor-pointer">
+                    <i data-lucide="plus" class="w-4 h-4"></i>
+                    Подати аудит
+                </button>
+            </div>
+        </div>
+
+        <div class="inline-flex flex-wrap p-1 rounded-xl bg-slate-200/70 gap-1">
+            <button onclick="setAuditFilter('all')" class="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${state.auditFilterStatus === 'all' ? 'bg-slate-900 text-white' : 'text-slate-700'}">Усі (${all.length})</button>
+            <button onclick="setAuditFilter('pending')" class="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${state.auditFilterStatus === 'pending' ? 'bg-amber-600 text-white' : 'text-slate-700'}">На розгляді (${pendingCnt})</button>
+            <button onclick="setAuditFilter('approved')" class="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${state.auditFilterStatus === 'approved' ? 'bg-emerald-600 text-white' : 'text-slate-700'}">Погоджено (${approvedCnt})</button>
+            <button onclick="setAuditFilter('rejected')" class="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${state.auditFilterStatus === 'rejected' ? 'bg-slate-700 text-white' : 'text-slate-700'}">Відхилено (${rejectedCnt})</button>
+        </div>
+
+        <div class="space-y-4">
+            ${cardsHtml}
+        </div>
+    `;
+}
+
+export async function submitAuditReply(id) {
+    const input = document.getElementById(`audit-reply-${id}`);
+    const btn = document.getElementById(`audit-reply-btn-${id}`);
+    const reply = input ? input.value.trim() : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Збереження...'; }
+    try {
+        await apiCommentAudit(id, reply);
+        renderCurrentView();
+        showToast('Пояснення куратора збережено', 'success');
+    } catch (err) {
+        showToast('Помилка: ' + err.message, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Зберегти пояснення'; }
+    }
+}
+
+export async function submitAuditReview(id, decision) {
+    if (!isAdmin()) return;
+    const noteInput = document.getElementById(`audit-admin-note-${id}`);
+    const adminComment = noteInput ? noteInput.value.trim() : '';
+    const title = decision === 'approved' ? 'Погодити перехресний аудит?' : 'Відхилити перехресний аудит?';
+    const msg = decision === 'approved'
+        ? 'Кейс буде додано в рейтинг перевіреного підрозділу (та +1 захід «Перехресний аудит» у журнал).'
+        : 'Заявку буде відхилено (на рейтинг не вплине, але збережеться в історії).';
+    openConfirmModal(title, msg, async () => {
+        const approveBtn = document.getElementById(`audit-approve-btn-${id}`);
+        const rejectBtn = document.getElementById(`audit-reject-btn-${id}`);
+        if (approveBtn) approveBtn.disabled = true;
+        if (rejectBtn) rejectBtn.disabled = true;
+        try {
+            await apiReviewAudit(id, decision, adminComment);
+            renderCurrentView();
+            showToast(decision === 'approved' ? 'Перехресний аудит погоджено та додано в рейтинг' : 'Заявку відхилено (збережено в історії)', 'info');
+        } catch (err) {
+            showToast('Помилка: ' + err.message, 'error');
+            if (approveBtn) approveBtn.disabled = false;
+            if (rejectBtn) rejectBtn.disabled = false;
+        }
+    });
 }

@@ -22,7 +22,7 @@ body {
 
 /* Clean executive PDF / Print layout */
 @media print {
-    aside, #sidebar-overlay, header, .no-print, button, select, input, textarea,
+    aside, #sidebar-overlay, header, .no-print, button:not(.print-keep), select, input, textarea,
     #modal-case, #modal-activity, #modal-sync, #modal-unit, #modal-confirm,
     #modal-login, #modal-password, #modal-user, #toast-container {
         display: none !important;

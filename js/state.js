@@ -15,8 +15,16 @@ export const state = {
     actFilterType: 'all',
     actFilterUnit: 'all',
     normFilterCurator: 'all',
+    caseFilterCurator: 'all',
+    caseFilterUnit: 'all',
+    caseFilterBlock: 'all',
+    caseFilterKind: 'all', // all | penalty | bonus | audit
+    caseSearchQuery: '',
+    auditFilterStatus: 'all', // all | pending | approved | rejected
+    caseModalMode: 'normal', // normal | audit
     cases: [],
     activities: [],
+    audits: [],
     syncUrl: '',
     sessionToken: '',
     currentUser: null, // { login, name, role: 'admin'|'curator', mustChangePassword }
@@ -52,8 +60,27 @@ export function canDelete() {
     return state.currentUser?.role === 'admin';
 }
 
-export function canEditUnit(unitId) {
+export function isMonthEditable(monthStr) {
+    if (!state.syncUrl || isAdmin()) return true;
+    const m = String(monthStr || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(m)) return false;
+    const todayIso = getLocalTodayISO();
+    const curMonth = todayIso.slice(0, 7);
+    const day = Number(todayIso.slice(8, 10)) || 1;
+    if (m === curMonth) return true;
+    if (m > curMonth) return false;
+    if (day <= 5) {
+        const [y, mo] = curMonth.split('-').map(Number);
+        const prev = new Date(y, mo - 2, 1);
+        const prevKey = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+        if (m === prevKey) return true;
+    }
+    return false;
+}
+
+export function canEditUnit(unitId, monthStr = null) {
     if (!canEdit()) return false;
+    if (monthStr && !isMonthEditable(monthStr)) return false;
     if (!state.syncUrl || isAdmin()) return true;
     const u = UNITS.find(x => x.id === unitId);
     return Boolean(u && state.currentUser?.name && u.curator === state.currentUser.name);
@@ -64,6 +91,12 @@ export function getEditableUnits() {
     if (!state.syncUrl || isAdmin()) return UNITS;
     const myName = state.currentUser?.name || '';
     return UNITS.filter(u => u.curator === myName);
+}
+
+export function getForeignUnits() {
+    if (!state.syncUrl || isAdmin()) return UNITS;
+    const myName = state.currentUser?.name || '';
+    return UNITS.filter(u => u.curator !== myName);
 }
 
 function readJSON(key, fallback) {
@@ -83,7 +116,8 @@ export function loadFromStorage() {
     state.cases = readJSON(STORAGE_KEYS.CASES, []);
     state.activities = readJSON(STORAGE_KEYS.ACTIVITIES, []);
     state.pending = readJSON(STORAGE_KEYS.PENDING, []);
-    state.syncUrl = localStorage.getItem(STORAGE_KEYS.SYNC_URL) || DEFAULT_API_URL || '';
+    const storedSyncUrl = localStorage.getItem(STORAGE_KEYS.SYNC_URL);
+    state.syncUrl = storedSyncUrl !== null ? storedSyncUrl : (DEFAULT_API_URL || '');
 
     const savedSession = readJSON(STORAGE_KEYS.SESSION, null);
     if (savedSession && savedSession.token && savedSession.user?.login) {
@@ -144,6 +178,7 @@ export function saveSession(token, user) {
 
 export function clearSession() {
     state.adminUsers = [];
+    state.audits = [];
     saveSession('', null);
 }
 

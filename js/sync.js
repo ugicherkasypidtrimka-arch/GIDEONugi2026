@@ -1,7 +1,6 @@
 import { applyDirectory, snapshotDirectory } from './config.js';
 import {
     canDelete,
-    canEdit,
     clearSession,
     saveDirectory,
     savePending,
@@ -27,6 +26,7 @@ let flushing = null;
 let syncing = null;
 let localMutationSeq = 0;
 let lastSyncAt = null;
+let needsAuthoritativePull = false;
 
 export function setSyncRerender(fn) {
     rerender = fn;
@@ -47,34 +47,58 @@ export function updateSyncIndicator() {
         dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
         label.textContent = 'Локальне збереження';
         sublabel.textContent = 'Натисніть для Google Sync';
+    } else if (syncing) {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0 animate-pulse';
+        label.textContent = 'Синхронізація...';
+        sublabel.textContent = 'Оновлення з Google Таблиці';
     } else if (state.pending.length > 0 && state.sessionToken) {
         dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0 animate-pulse';
         label.textContent = `Очікує відправки: ${state.pending.length}`;
         sublabel.textContent = 'Натисніть для синхронізації';
+    } else if (state.pending.length > 0 && !state.sessionToken) {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
+        label.textContent = `Невідправлені зміни: ${state.pending.length}`;
+        sublabel.textContent = 'Увійдіть для відправки в таблицю';
     } else {
         dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0';
         label.textContent = 'Google Sync підключено';
         sublabel.textContent = lastSyncAt
             ? 'Синхронізовано ' + lastSyncAt.toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' })
-            : 'Натисніть для керування';
+            : 'Натисніть для синхронізації';
     }
 }
 
 // ----------------------------------------------------------------- transport
 
+const API_TIMEOUT_MS = 25000;
+
 async function callApi(payload, urlOverride = null) {
     const url = urlOverride !== null ? urlOverride : state.syncUrl;
     if (!url) throw new Error('URL Google Sync не вказано');
+    const isDifferentUrl = urlOverride !== null && urlOverride !== state.syncUrl;
     const body = { ...payload };
-    if (state.sessionToken && !Object.prototype.hasOwnProperty.call(body, 'session')) {
+    if (!isDifferentUrl && state.sessionToken && !Object.prototype.hasOwnProperty.call(body, 'session')) {
         body.session = state.sessionToken;
     }
-    // text/plain keeps this a "simple" request (no CORS preflight), which Apps Script requires
-    const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(body)
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    let res;
+    try {
+        // text/plain keeps this a "simple" request (no CORS preflight), which Apps Script requires
+        res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(body),
+            signal: controller.signal
+        });
+    } catch (err) {
+        if (err?.name === 'AbortError') {
+            throw new Error('Перевищено час очікування відповіді сервера (25 с)');
+        }
+        throw err;
+    } finally {
+        clearTimeout(timer);
+    }
     if (!res.ok) throw new Error('HTTP ' + res.status);
     let data;
     try {
@@ -87,7 +111,7 @@ async function callApi(payload, urlOverride = null) {
         err.code = data.code || '';
         if (err.code === 'AUTH' && state.sessionToken) {
             clearSession();
-            if (state.activeTab === 'admin') state.activeTab = 'overview';
+            if (state.activeTab === 'admin' || state.activeTab === 'audits') state.activeTab = 'overview';
             updateSyncIndicator();
             rerender();
         }
@@ -115,7 +139,8 @@ function addOpToPending(op) {
     if (op.op === 'delete' && prev?.op === 'upsert' && !state.syncUrl) {
         return true;
     }
-    state.pending.push(op);
+    const owner = state.currentUser?.login || '';
+    state.pending.push(owner ? { ...op, owner } : op);
     return true;
 }
 
@@ -167,14 +192,26 @@ export function flushPending(urlOverride = null) {
 
     flushing = (async () => {
         let sent = 0;
+        let hadRejected = false;
         try {
+            const myLogin = state.currentUser?.login || '';
+            // Відкидаємо чужі невідправлені операції іншого користувача, якщо такі лишились
+            const foreignOps = state.pending.filter(p => p.owner && myLogin && p.owner !== myLogin);
+            if (foreignOps.length > 0) {
+                state.pending = state.pending.filter(p => !foreignOps.includes(p));
+                savePending();
+                needsAuthoritativePull = true;
+            }
             while (state.pending.length > 0 && state.sessionToken) {
                 const batch = state.pending.slice(0, 200);
-                const res = await callApi({ action: 'push', ops: batch }, urlOverride);
+                const cleanOps = batch.map(({ owner, ...rest }) => rest);
+                const res = await callApi({ action: 'push', ops: cleanOps }, urlOverride);
                 state.pending = state.pending.filter(p => !batch.includes(p));
                 savePending();
                 sent += Number(res.applied) || 0;
                 if (res.rejected > 0) {
+                    hadRejected = true;
+                    needsAuthoritativePull = true;
                     showToast(`Частину операцій (${res.rejected}) відхилено сервером через обмеження прав`, 'error');
                 }
             }
@@ -182,6 +219,11 @@ export function flushPending(urlOverride = null) {
         } finally {
             flushing = null;
             updateSyncIndicator();
+        }
+        if (hadRejected && !syncing) {
+            pullFromSheet(urlOverride, true).then(pulled => {
+                if (pulled.cases > 0 || pulled.events > 0 || pulled.metaChanged) rerender();
+            }).catch(err => console.warn('Authoritative pull after reject failed:', err));
         }
         return sent;
     })();
@@ -204,18 +246,29 @@ function recordsEqual(a, b) {
     return true;
 }
 
-function mergeRecords(type, local, incoming) {
+function mergeRecords(type, local, incoming, fullReplace = false) {
     const map = new Map(local.map(r => [r.id, r]));
+    const incomingIds = new Set();
     let changed = 0;
     for (const r of incoming) {
-        if (!r || !r.id || hasPending(type, r.id)) continue;
+        if (!r || !r.id) continue;
+        incomingIds.add(r.id);
+        if (hasPending(type, r.id)) continue;
         const cur = map.get(r.id);
         if (r.deleted) {
             if (cur) { map.delete(r.id); changed++; }
-        } else if (!cur || !r.updatedAt || !cur.updatedAt || r.updatedAt >= cur.updatedAt) {
+        } else if (fullReplace || !cur || !r.updatedAt || !cur.updatedAt || r.updatedAt >= cur.updatedAt) {
             const { deleted, ...clean } = r;
             if (!cur || !recordsEqual(clean, cur)) {
                 map.set(r.id, clean);
+                changed++;
+            }
+        }
+    }
+    if (fullReplace) {
+        for (const [id] of map) {
+            if (!isDemoId(id) && !hasPending(type, id) && !incomingIds.has(id)) {
+                map.delete(id);
                 changed++;
             }
         }
@@ -231,7 +284,7 @@ function applyServerDirectory(dir) {
     return snapshotDirectory() !== before;
 }
 
-async function pullFromSheet(urlOverride = null) {
+async function pullFromSheet(urlOverride = null, forceAuthoritative = false) {
     const seqBefore = localMutationSeq;
     const data = await callApi({ action: 'pull' }, urlOverride);
     if (localMutationSeq !== seqBefore) {
@@ -245,7 +298,7 @@ async function pullFromSheet(urlOverride = null) {
 
     if (state.sessionToken && data.sessionValid === false) {
         clearSession();
-        if (state.activeTab === 'admin') state.activeTab = 'overview';
+        if (state.activeTab === 'admin' || state.activeTab === 'audits') state.activeTab = 'overview';
         metaChanged = true;
     } else if (data.me && state.sessionToken) {
         if (JSON.stringify(state.currentUser) !== JSON.stringify(data.me)) {
@@ -253,10 +306,20 @@ async function pullFromSheet(urlOverride = null) {
             if (state.activeTab === 'admin' && data.me.role !== 'admin') state.activeTab = 'overview';
             metaChanged = true;
         }
+        if (Array.isArray(data.audits)) {
+            if (JSON.stringify(state.audits) !== JSON.stringify(data.audits)) {
+                state.audits = data.audits;
+                metaChanged = true;
+            }
+        }
     }
 
-    const c = mergeRecords('case', state.cases, Array.isArray(data.cases) ? data.cases : []);
-    const e = mergeRecords('event', state.activities, Array.isArray(data.events) ? data.events : []);
+    // Сервер завжди віддає повний знімок Cases/Activities: усе, що не є demo_ і не лежить
+    // у state.pending, має точно відповідати Google Таблиці (включно з ручним видаленням рядків у таблиці).
+    const fullReplace = true;
+    needsAuthoritativePull = false;
+    const c = mergeRecords('case', state.cases, Array.isArray(data.cases) ? data.cases : [], fullReplace);
+    const e = mergeRecords('event', state.activities, Array.isArray(data.events) ? data.events : [], fullReplace);
     if (c.changed > 0 || e.changed > 0) {
         state.cases = c.list;
         state.activities = e.list;
@@ -280,14 +343,28 @@ export async function apiLogin(login, password) {
 
 export async function apiLogout() {
     if (state.syncUrl && state.sessionToken) {
+        if (state.pending.length > 0) {
+            try {
+                await flushPending();
+            } catch (err) {
+                console.warn('Flush before logout failed:', err);
+            }
+        }
         try {
             await callApi({ action: 'logout' });
         } catch (err) {
             console.warn('Logout request failed:', err);
         }
     }
+    if (state.pending.length > 0) {
+        const dropped = state.pending.length;
+        state.pending = [];
+        savePending();
+        needsAuthoritativePull = true;
+        showToast(`Увага: ${dropped} невідправлених офлайн-змін не вдалося передати на сервер`, 'error');
+    }
     clearSession();
-    if (state.activeTab === 'admin') state.activeTab = 'overview';
+    if (state.activeTab === 'admin' || state.activeTab === 'audits') state.activeTab = 'overview';
     updateSyncIndicator();
     rerender();
 }
@@ -311,6 +388,7 @@ export async function apiSaveUser(payload) {
     const data = await callApi({ action: 'saveUser', ...payload });
     state.adminUsers = Array.isArray(data.users) ? data.users : [];
     if (data.directory) applyServerDirectory(data.directory);
+    if (data.me && state.sessionToken) saveSession(state.sessionToken, data.me);
     return state.adminUsers;
 }
 
@@ -339,13 +417,58 @@ export async function apiSaveUnits(units) {
     return data;
 }
 
+// ----------------------------------------------------------------- cross-audit API
+
+export async function apiListAudits() {
+    const data = await callApi({ action: 'listAudits' });
+    state.audits = Array.isArray(data.audits) ? data.audits : [];
+    return state.audits;
+}
+
+export async function apiSubmitAudit(payload) {
+    const data = await callApi({ action: 'submitAudit', ...payload });
+    if (Array.isArray(data.audits)) state.audits = data.audits;
+    return data.audit;
+}
+
+export async function apiCommentAudit(id, curatorReply) {
+    const data = await callApi({ action: 'commentAudit', id, curatorReply });
+    if (Array.isArray(data.audits)) state.audits = data.audits;
+    return data.audit;
+}
+
+export async function apiReviewAudit(id, decision, adminComment = '') {
+    const data = await callApi({ action: 'reviewAudit', id, decision, adminComment });
+    if (Array.isArray(data.audits)) state.audits = data.audits;
+    if (Array.isArray(data.cases)) {
+        const c = mergeRecords('case', state.cases, data.cases);
+        state.cases = c.list;
+    }
+    if (Array.isArray(data.events)) {
+        const e = mergeRecords('event', state.activities, data.events);
+        state.activities = e.list;
+    }
+    saveToStorage();
+    return data.audit;
+}
+
 // ----------------------------------------------------------------- public sync API
 
 function getModalUrlCandidate() {
+    const modal = document.getElementById('modal-sync');
+    if (!modal || modal.classList.contains('hidden')) return null;
     const urlEl = document.getElementById('sync-url-input');
     const urlVal = urlEl?.value?.trim();
     if (urlVal && urlVal !== state.syncUrl) return urlVal;
     return null;
+}
+
+function isUserEditingMainContent() {
+    const active = document.activeElement;
+    const main = document.getElementById('main-content');
+    if (!active || !main || !main.contains(active)) return false;
+    const tag = active.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 export async function syncNow(silent = false) {
@@ -355,11 +478,20 @@ export async function syncNow(silent = false) {
         if (!silent) showToast('Спочатку вкажіть URL Google Sync', 'error');
         return;
     }
-    if (syncing) return syncing;
+    if (syncing) {
+        if (!silent) showToast('Синхронізація вже триває...', 'info');
+        return syncing;
+    }
 
+    if (!silent) showToast('Відбувається синхронізація...', 'info');
     syncing = (async () => {
         setStatus('Синхронізація...');
         try {
+            if (urlCandidate) {
+                await callApi({ action: 'ping', session: '' }, urlCandidate);
+                clearSession();
+                saveSyncConfig(urlCandidate);
+            }
             let sent = 0;
             let pulled = { cases: 0, events: 0, metaChanged: false, stale: false };
             for (let attempt = 0; attempt < 2; attempt++) {
@@ -367,25 +499,31 @@ export async function syncNow(silent = false) {
                 pulled = await pullFromSheet(urlCandidate);
                 if (!pulled.stale) break;
             }
-            if (urlCandidate) {
-                saveSyncConfig(urlCandidate);
+            if (!pulled.stale) {
+                lastSyncAt = new Date();
             }
-            lastSyncAt = new Date();
-            updateSyncIndicator();
             if (pulled.cases > 0 || pulled.events > 0 || pulled.metaChanged) {
-                rerender();
+                if (!silent || !isUserEditingMainContent()) {
+                    rerender();
+                }
             }
-            setStatus(`Готово. Відправлено змін: ${sent}. Оновлено з таблиці: оцінок ${pulled.cases}, заходів ${pulled.events}.`);
-            if (!silent) showToast('Синхронізовано з Google Таблицею', 'success');
+            if (pulled.stale) {
+                setStatus('Синхронізацію відкладено через одночасні локальні зміни — повторіть за секунду.');
+                if (!silent) showToast('Виконувалися локальні зміни — натисніть «Синхронізувати» ще раз', 'info');
+            } else {
+                setStatus(`Готово. Відправлено змін: ${sent}. Оновлено з таблиці: оцінок ${pulled.cases}, заходів ${pulled.events}.`);
+                if (!silent) showToast('Синхронізовано з Google Таблицею', 'success');
+            }
         } catch (err) {
             console.error(err);
-            updateSyncIndicator();
             setStatus('Помилка синхронізації: ' + err.message + '. Зміни збережені локально й будуть відправлені пізніше.');
             if (!silent) showToast('Помилка синхронізації', 'error');
         } finally {
             syncing = null;
+            updateSyncIndicator();
         }
     })();
+    updateSyncIndicator();
     return syncing;
 }
 
@@ -401,9 +539,14 @@ export async function saveSyncSettings() {
         showToast('Google Sync вимкнено', 'info');
         return;
     }
+    if (!/^https:\/\//i.test(url)) {
+        setStatus('URL має починатися з https:// (веб-додаток Google Apps Script).');
+        showToast('Некоректний URL (потрібен https://)', 'error');
+        return;
+    }
     setStatus('Перевірка підключення...');
     try {
-        await callApi({ action: 'ping' }, url);
+        await callApi({ action: 'ping', session: '' }, url);
         if (url !== state.syncUrl) clearSession();
         saveSyncConfig(url);
         updateSyncIndicator();
@@ -415,32 +558,6 @@ export async function saveSyncSettings() {
         setStatus('Не вдалося підключитись: ' + err.message + '. Налаштування не змінено.');
         showToast('Помилка підключення', 'error');
     }
-}
-
-/** Queue every local (non-demo) record, e.g. for the first upload of an existing local base. */
-export async function pushAllLocal() {
-    if (!canEdit()) {
-        showToast('Увійдіть під обліковим записом для відправки даних', 'error');
-        return;
-    }
-    const urlCandidate = getModalUrlCandidate();
-    if (!urlCandidate && !state.syncUrl) {
-        showToast('Спочатку вкажіть URL Google Sync', 'error');
-        return;
-    }
-    const now = new Date().toISOString();
-    const ops = [];
-    state.cases.filter(c => !isDemoId(c.id)).forEach(c => {
-        if (!c.updatedAt) c.updatedAt = c.createdAt || now;
-        ops.push({ op: 'upsert', type: 'case', data: c });
-    });
-    state.activities.filter(a => !isDemoId(a.id)).forEach(a => {
-        if (!a.updatedAt) a.updatedAt = a.createdAt || now;
-        ops.push({ op: 'upsert', type: 'event', data: a });
-    });
-    queueBatch(ops);
-    saveToStorage();
-    await syncNow(false);
 }
 
 // ------------------------------------------------------------ JSON backup

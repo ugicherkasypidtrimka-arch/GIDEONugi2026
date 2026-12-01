@@ -43,7 +43,7 @@
 
     <link rel="stylesheet" href="./css/styles.css">
 </head>
-<body class="min-h-screen flex bg-[#f8fafc] text-slate-900 overflow-x-hidden">
+<body class="min-h-screen flex bg-[#f8fafc] text-slate-900 overflow-x-clip">
 
     <!-- Mobile Sidebar Overlay -->
     <div id="sidebar-overlay" onclick="toggleMobileSidebar()" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-40 hidden lg:hidden transition-opacity"></div>
@@ -79,12 +79,26 @@
                         </span>
                         <span class="text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">22</span>
                     </button>
+                    <button onclick="switchTab('cases')" data-nav="cases" class="nav-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer">
+                        <span class="flex items-center gap-3">
+                            <i data-lucide="file-text" class="w-4 h-4"></i>
+                            Реєстр оцінок
+                        </span>
+                        <span id="nav-cases-count" class="text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">0</span>
+                    </button>
                     <button onclick="switchTab('activities')" data-nav="activities" class="nav-btn w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer">
                         <span class="flex items-center gap-3">
                             <i data-lucide="clipboard-check" class="w-4 h-4"></i>
                             Журнал заходів
                         </span>
                         <span id="nav-activities-count" class="text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">0</span>
+                    </button>
+                    <button id="nav-audits-btn" onclick="switchTab('audits')" data-nav="audits" class="nav-btn hidden w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer">
+                        <span class="flex items-center gap-3">
+                            <i data-lucide="scale" class="w-4 h-4"></i>
+                            Перехресний аудит
+                        </span>
+                        <span id="nav-audits-count" class="text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">0</span>
                     </button>
                 </div>
             </div>
@@ -232,6 +246,13 @@
                         <span class="sm:hidden">Захід</span>
                     </button>
 
+                    <!-- Cross-Audit Action (logged-in users when Google Sync is active) -->
+                    <button id="btn-cross-audit" onclick="openAuditModal()" title="Подати перехресний аудит по іншому підрозділу" class="hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-all shadow-sm cursor-pointer">
+                        <i data-lucide="scale" class="w-4 h-4"></i>
+                        <span class="hidden lg:inline">Перехресний аудит</span>
+                        <span class="lg:hidden">Аудит</span>
+                    </button>
+
                     <!-- Utility Controls -->
                     <div class="flex items-center gap-1.5 border-l border-slate-200 pl-2 ml-0.5">
                         <button id="btn-demo" onclick="requestLoadDemo()" title="Завантажити або прибрати демо-дані (Листопад 2026)" class="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-amber-200 bg-amber-50/70 text-amber-800 hover:bg-amber-100 text-xs font-semibold transition-colors cursor-pointer">
@@ -306,6 +327,9 @@
                 </button>
             </div>
             <form id="form-case" onsubmit="submitCaseForm(event)" class="p-6 space-y-4 overflow-y-auto">
+                <div id="case-audit-banner" class="hidden p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 leading-relaxed">
+                    <b>Режим перехресного аудиту:</b> заявка не впливатиме на рейтинг і не буде видна іншим, доки її не погодить адміністратор. Куратор обраного підрозділу зможе ознайомитися та залишити пояснення.
+                </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                         <label class="block text-xs font-semibold text-slate-600 mb-1.5">Дата події</label>
@@ -350,12 +374,12 @@
 
                 <div>
                     <label class="block text-xs font-semibold text-slate-600 mb-1.5">Коментар / суть кейсу (знеособлено)</label>
-                    <textarea id="case-comment" rows="3" placeholder="Наприклад: Зміна ГРПП, запис Motorola 14:22 — не контролював руки водія під час перевірки документів..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#d97706]/30 focus:border-[#d97706]"></textarea>
+                    <textarea id="case-comment" rows="3" maxlength="2000" placeholder="Наприклад: Зміна ГРПП, запис Motorola 14:22 — не контролював руки водія під час перевірки документів..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#d97706]/30 focus:border-[#d97706]"></textarea>
                 </div>
 
                 <div class="pt-2 flex items-center justify-end gap-2.5">
                     <button type="button" onclick="closeModal('modal-case')" class="px-4 py-2 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">Скасувати</button>
-                    <button type="submit" class="px-5 py-2 rounded-xl bg-[#d97706] hover:bg-amber-700 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer">Зберегти оцінку</button>
+                    <button id="case-submit-btn" type="submit" class="px-5 py-2 rounded-xl bg-[#d97706] hover:bg-amber-700 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer">Зберегти оцінку</button>
                 </div>
             </form>
         </div>
@@ -410,7 +434,7 @@
 
                 <div>
                     <label class="block text-xs font-semibold text-slate-600 mb-1.5">Примітка / результат</label>
-                    <textarea id="act-modal-note" rows="3" placeholder="Короткий підсумок перевірки, кількість переглянутих змін або результат виїзду..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/20 focus:border-slate-900"></textarea>
+                    <textarea id="act-modal-note" rows="3" maxlength="2000" placeholder="Короткий підсумок перевірки, кількість переглянутих змін або результат виїзду..." class="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/20 focus:border-slate-900"></textarea>
                 </div>
 
                 <div class="pt-2 flex items-center justify-end gap-2.5">
@@ -437,7 +461,7 @@
             </div>
             <div class="p-6 space-y-4">
                 <p class="text-xs text-slate-600 leading-relaxed">
-                    База даних — спільна Google Таблиця. Вставте URL веб-додатка Google Apps Script (закінчується на <code class="px-1 py-0.5 bg-slate-100 rounded text-slate-800">/exec</code>, див. <code class="px-1 py-0.5 bg-slate-100 rounded text-slate-800">gas/Code.gs</code>). Перегляд доступний усім, а внесення змін — після входу під своїм логіном і паролем.
+                    База даних — спільна Google Таблиця. Вставте URL веб-додатка Google Apps Script (закінчується на <code class="px-1 py-0.5 bg-slate-100 rounded text-slate-800">/exec</code>). Перегляд доступний усім, а внесення змін — після входу під своїм логіном і паролем.
                 </p>
 
                 <div>
@@ -452,10 +476,6 @@
                     <button onclick="syncNow()" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer">
                         <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
                         Синхронізувати
-                    </button>
-                    <button id="btn-push-all-local" onclick="pushAllLocal()" title="Відправити в таблицю всю локальну базу (перше завантаження)" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#d97706] hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer">
-                        <i data-lucide="cloud-upload" class="w-3.5 h-3.5"></i>
-                        Відправити всю базу
                     </button>
                 </div>
 

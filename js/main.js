@@ -2,7 +2,6 @@ import { loadFromStorage } from './state.js';
 import {
     exportJSON,
     importJSON,
-    pushAllLocal,
     saveSyncSettings,
     setSyncRerender,
     syncNow,
@@ -18,6 +17,7 @@ import {
     onMonthChange,
     onUnitSelectChange,
     openActivityModal,
+    openAuditModal,
     openCaseModal,
     openEditActivityModal,
     openEditCaseModal,
@@ -28,6 +28,7 @@ import {
     openUserModal,
     populateMonthSelector,
     refreshAdminUsers,
+    refreshAudits,
     renderCurrentView,
     requestClearMonth,
     requestDeleteActivity,
@@ -38,11 +39,16 @@ import {
     requestUnlockUser,
     saveUnitsAssignments,
     setActFilter,
+    setAuditFilter,
+    setCaseFilter,
+    setCaseSearchQuery,
     setCuratorFilter,
     setNormFilterCurator,
     setSearchQuery,
     setViewMode,
     submitActivityForm,
+    submitAuditReply,
+    submitAuditReview,
     submitCaseForm,
     submitLoginForm,
     submitPasswordForm,
@@ -76,7 +82,6 @@ Object.assign(window, {
     openSyncModal,
     saveSyncSettings,
     syncNow: () => syncNow(false),
-    pushAllLocal,
     exportJSON,
     importJSON: (event) => importJSON(event, renderCurrentView),
     openUnitModal,
@@ -100,7 +105,15 @@ Object.assign(window, {
     requestResetUserPassword,
     requestDeleteUser,
     applyClusterCurator,
-    saveUnitsAssignments
+    saveUnitsAssignments,
+    // Cases registry & Cross-Audit
+    openAuditModal,
+    refreshAudits,
+    setAuditFilter,
+    submitAuditReply,
+    submitAuditReview,
+    setCaseFilter,
+    setCaseSearchQuery
 });
 
 // Boot application
@@ -114,9 +127,16 @@ window.addEventListener('DOMContentLoaded', () => {
     syncNow(true);
 });
 
+let lastVisibilitySyncAt = 0;
 window.addEventListener('online', () => syncNow(true));
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') syncNow(true);
+    if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibilitySyncAt >= 30000) {
+            lastVisibilitySyncAt = now;
+            syncNow(true);
+        }
+    }
 });
 
 // Close modals with Esc or by clicking on the dimmed backdrop

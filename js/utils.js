@@ -6,14 +6,15 @@ export function formatNum(n) {
 
 export function formatDateUA(isoDate) {
     if (!isoDate) return '—';
-    const str = String(isoDate);
-    const parts = str.split('-');
-    if (parts.length !== 3) return str;
-    return `${parts[2]}.${parts[1]}.${parts[0]}`;
+    const str = String(isoDate).trim();
+    const datePart = str.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(str) ? str.slice(0, 10) : str;
+    const parts = datePart.split('-');
+    if (parts.length !== 3) return escapeHtml(str);
+    return escapeHtml(`${parts[2]}.${parts[1]}.${parts[0]}`);
 }
 
 export function escapeHtml(str) {
-    return String(str || '')
+    return String(str ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
